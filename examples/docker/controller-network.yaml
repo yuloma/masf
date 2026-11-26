@@ -1,0 +1,5 @@
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${MASF_CONTROL_SUBNET:?Define MASF_CONTROL_SUBNET fuera del pool de checks}"

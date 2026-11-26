@@ -1,13 +1,19 @@
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
-from .system import TaskStopped, clean, command, docker_env, filtered
+from .network_pool import (
+    INSTALLATION, VERIFICATION, NetworkFailure, cleanup_action, docker_failure, fingerprint, inventory, lock,
+    subnets, sync_directory, write_json,
+)
+from .system import CommandTimeout, TaskStopped, clean, command, docker_env, filtered
 from .recovery import retryable
 
 
@@ -61,8 +67,9 @@ def compose_files(config, profile, folder, workspace):
         for network in (doc.get("networks") or {}).values():
             allow_keys(network, "internal ipam", "network")
             if network and "ipam" in network:
-                allow_keys(network["ipam"], "config", "ipam")
-                for subnet in network["ipam"]["config"]:
+                ipam = network["ipam"] or {}
+                allow_keys(ipam, "config", "ipam")
+                for subnet in ipam.get("config") or []:
                     allow_keys(subnet, "subnet", "subnet")
         for volume in (doc.get("volumes") or {}).values():
             allow_keys(volume, "", "volume")
@@ -82,8 +89,52 @@ def remove_profiles(stop, workspace):
                 shutil.rmtree(folder)
 
 
-def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
+def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None,
+           policy=None, reservations=None, job=None, attempt=None, verification=None):
     deadline = time.monotonic() + timeout
+    folder.mkdir()
+    excluded = set()
+    for index in range(3):
+        try:
+            return verify_once(
+                repo, config, workspace, sha, folder, owner, timeout, deadline,
+                guard=guard, policy=policy, reservations=reservations, job=job,
+                attempt=attempt, verification=verification, excluded=excluded, retry=index,
+            )
+        except NetworkFailure as exc:
+            if index == 2 or not getattr(exc, "retry_blocks", ()):
+                raise
+            excluded.update(exc.retry_blocks)
+            report = folder / "checks.json"
+            report.rename(folder / f"checks-network-retry-{index + 1}.json")
+
+
+def verify_once(repo, config, workspace, sha, folder, owner, timeout, deadline, *,
+                guard, policy, reservations, job, attempt, verification, excluded, retry):
+    pool = policy if repo.get("compose") else None
+    if pool:
+        if reservations is None:
+            raise ValueError("Falta el registro de reservas del controlador")
+        try:
+            reservations.reconcile(remove_profiles, timeout=max(0, deadline - time.monotonic()), guard=guard)
+        except (NetworkFailure, TaskStopped) as exc:
+            report = {"sha": sha, "passed": False, "commands": [], "network_pool": {"pool": pool}}
+            note_failure(report, exc)
+            write_json(folder / "checks.json", filtered(report))
+            raise
+    context = lock(folder / "network.lock", timeout=timeout, guard=guard) if pool else nullcontext()
+    with context as fd:
+        if pool:
+            sync_directory(folder)
+            sync_directory(folder.parent)
+        return run_verification(
+            repo, config, workspace, sha, folder, owner, timeout, deadline,
+            guard, pool, reservations, job, attempt, verification, excluded, retry, fd,
+        )
+
+
+def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadline,
+                     guard, pool, reservations, job, attempt, verification, excluded, retry, fd):
 
     def remaining():
         return max(0, deadline - time.monotonic())
@@ -91,10 +142,15 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
     name = "masf-check-" + uuid.uuid4().hex
     env = docker_env() | {"MASF_WORKSPACE": str(workspace)}
     record = {"sha": sha, "name": name, "commands": [], "passed": False}
-    folder.mkdir()
     report = folder / "checks.json"
     file = folder / "cleanup.json"
     compose = repo.get("compose")
+    reservation_path = None
+    generated = {}
+    if pool:
+        record["network_pool"] = {"pool": pool}
+        if retry:
+            record["network_retries"] = [f"checks-network-retry-{n}.json" for n in range(1, retry + 1)]
     if compose:
         profiles_folder = workspace.parent / (name + "-profiles")
         profiles_folder.mkdir(mode=0o700)
@@ -111,17 +167,14 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
                 name,
                 *profiles,
             ]
-            model = json.loads(
-                command(
+
+            def read_model(stack):
+                return json.loads(command(
                     stack + ["config", "--format", "json"],
-                    env=env,
-                    timeout=remaining(),
-                    guard=guard,
-                )
-            )
-            record["profile_sha256"] = hashlib.sha256(
-                json.dumps(model, sort_keys=True).encode()
-            ).hexdigest()
+                    env=env, timeout=remaining(), guard=guard,
+                ))
+
+            model = read_model(stack)
             record["service"] = compose["service"]
             for svc in model["services"].values():
                 if "build" in svc and (
@@ -133,6 +186,71 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
                         raise ValueError("Montaje fuera del checkout")
             if compose["service"] not in model["services"]:
                 raise ValueError("No existe el servicio " + compose["service"])
+            model_has_build = any("build" in svc for svc in model["services"].values())
+
+            def stop_command(stack):
+                stop = stack + ["down", "--volumes", "--remove-orphans"]
+                if model_has_build:
+                    # Builds have no explicit image name, so only their project tags are local.
+                    stop.extend(["--rmi", "local"])
+                return stop
+
+            if pool:
+                # Compose includes the implicit default network in its effective model.
+                definitions = model.get("networks", {})
+                reservation = {
+                    "project": name, "job": job, "attempt": attempt, "verification": verification or name,
+                    "state": "reserved",
+                    "lock": str(folder / "network.lock"), "evidence": str(report),
+                    "workspace": str(workspace), "sha": sha,
+                }
+
+                def freeze(item, allocated):
+                    nonlocal stack, model
+                    generated.update(allocated)
+                    labels = {INSTALLATION: item["installation"], VERIFICATION: name}
+                    override = {
+                        "networks": {
+                            key: {"labels": labels} | (
+                                {"ipam": {"config": [{"subnet": allocated[key]}]}}
+                                if key in allocated else {}
+                            ) for key in definitions
+                        },
+                        "services": {key: {"labels": labels} for key in model["services"]},
+                        "volumes": {key: {"labels": labels} for key in model.get("volumes", {})},
+                    }
+                    # JSON is also a Compose-supported YAML document.
+                    path = profiles_folder / "network-pool.yaml"
+                    write_json(path, override)
+                    stack += ["-f", str(path)]
+                    model = read_model(stack)
+                    if model.get("networks", {}).keys() != definitions.keys():
+                        raise NetworkFailure("network_model_changed", "Revisa las redes efectivas del perfil")
+                    for key, network in model.get("networks", {}).items():
+                        if (network["ipam"]["config"] != [{"subnet": item["subnets"][key]}]
+                                or network.get("internal") != definitions[key].get("internal")
+                                or network.get("labels") != labels):
+                            raise NetworkFailure("network_model_changed", f"Revisa el IPAM efectivo de {key}")
+                    item["stop"] = stop_command(stack)
+                    item["network_names"] = {key: definition["name"]
+                                             for key, definition in model.get("networks", {}).items()}
+                    item["volume_names"] = [volume["name"] for volume in model.get("volumes", {}).values()]
+                    item["manifests"] = {filename: fingerprint(Path(filename))
+                                         for filename in stack[stack.index("-f") + 1::2]}
+                    sync_profiles(profiles_folder, item["manifests"])
+                    record["network_pool"] = item["capacity"] | {"subnets": item["subnets"]}
+                    record["manifest_sha256"] = item["manifests"]
+
+                try:
+                    reservation_path = reservations.reserve(
+                        pool, reservation, definitions, freeze,
+                        timeout=remaining(), guard=guard, excluded=excluded,
+                    )
+                finally:
+                    record["network_pool"] = record["network_pool"] | reservation.get("capacity", {})
+            record["profile_sha256"] = hashlib.sha256(
+                json.dumps(model, sort_keys=True).encode()
+            ).hexdigest()
             start = stack + [
                 "up",
                 "-d",
@@ -142,12 +260,12 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
                 str(timeout),
             ]
             execute = stack + ["exec", "-T", compose["service"]]
-            stop = stack + ["down", "--volumes", "--remove-orphans"]
-            if any("build" in svc for svc in model["services"].values()):
-                # Builds have no explicit image name, so only their project tags are local.
-                stop.extend(["--rmi", "local"])
-        except BaseException:
-            shutil.rmtree(profiles_folder)
+            stop = stop_command(stack)
+        except BaseException as exc:
+            note_failure(record, exc)
+            write_json(report, filtered(record))
+            if reservation_path is None:
+                shutil.rmtree(profiles_folder)
             raise
     else:
         start = [
@@ -178,10 +296,24 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
         ]
         execute = ["docker", "exec", name]
         stop = ["docker", "rm", "-f", name]
-    report.write_text(json.dumps(filtered(record), indent=2))
-    file.write_text(json.dumps(filtered([stop, str(workspace)])))
+    original = None
+    starting = True
     try:
-        command(start, env=env, timeout=remaining(), guard=guard)
+        write_json(report, filtered(record))
+        # Keep the legacy journal shape for tools that display the frozen command.
+        write_json(file, [stop, str(workspace)])
+        if remaining() <= 0:
+            raise CommandTimeout("Se agotó el plazo de checks antes del arranque")
+        options = {}
+        if pool:
+            reservation["state"] = "creating"
+            write_json(reservation_path, reservation)
+            options["pass_fds"] = (fd,)
+        command(start, env=env, timeout=remaining(), guard=guard, **options)
+        starting = False
+        if pool:
+            reservation["state"] = "running"
+            write_json(reservation_path, reservation)
         for args in repo["setup"] + repo["checks"]:
             then = time.monotonic()
             entry = {"argv": args}
@@ -214,10 +346,54 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
                 entry["seconds"] = round(time.monotonic() - then, 3)
         else:
             record["passed"] = True
+    except BaseException as exc:
+        original = docker_failure(exc) if starting and not isinstance(exc, TaskStopped) else None
+        original = original or exc
+        note_failure(record, original)
+        if original is exc:
+            raise
+        raise original from exc
     finally:
-        report.write_text(json.dumps(filtered(record), indent=2))
-        command(stop, env=env, timeout=timeout)
-        file.unlink()
-        if compose:
-            remove_profiles(stop, workspace)
+        try:
+            write_json(report, filtered(record))
+            if pool:
+                reservations.cleanup(reservation_path, reservation, fd, timeout=timeout, run=command)
+            else:
+                command(stop, env=env, timeout=timeout)
+                file.unlink(missing_ok=True)
+            if compose:
+                remove_profiles(stop, workspace)
+        except Exception as exc:
+            record.update(cleanup_pending=True, cleanup_error=clean(str(exc)),
+                          cleanup_action=cleanup_action(exc), passed=False)
+            write_json(report, filtered(record))
+            if original is None:
+                raise
+        else:
+            if (starting and isinstance(original, NetworkFailure)
+                    and original.kind == "network_overlap" and generated and remaining() > 0):
+                # A foreign network can appear after the allocation snapshot.
+                blocks = list(map(ipaddress.IPv4Network, generated.values()))
+                try:
+                    others = list(subnets(inventory(env, timeout=remaining(), guard=guard)))
+                except (OSError, RuntimeError):
+                    pass  # Keep the original overlap if the retry inventory is unavailable.
+                else:
+                    overlapping = [block for block in blocks if any(block.overlaps(other) for other in others)]
+                    original.retry_blocks = overlapping or blocks[:1]
     return record
+
+
+def note_failure(record, exc):
+    record["failure_kind"] = "cancelled" if isinstance(exc, TaskStopped) else "infrastructure"
+    record["error"] = clean(str(exc))
+    if isinstance(exc, NetworkFailure):
+        record.update(network_failure=exc.kind, action=exc.action, retryable=exc.temporary)
+
+
+def sync_profiles(folder, manifests):
+    for filename in manifests:
+        with open(filename, "rb") as stream:
+            os.fsync(stream.fileno())
+    sync_directory(folder)
+    sync_directory(folder.parent)

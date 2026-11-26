@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import os
 import re
 import tomllib
@@ -121,6 +122,27 @@ def validate_compose(profile, directory, field):
     )
 
 
+def ipv4_cidr(value, field):
+    string(value, field)
+    try:
+        if "/" in value and value.rsplit("/", 1)[1].isdecimal():
+            return ipaddress.IPv4Network(value)
+    except ValueError:
+        pass
+    raise ConfigError(f"Configuración inválida: {field}: se requiere un CIDR IPv4 canónico")
+
+
+def network_pool(value):
+    field = "docker.network_pool"
+    value = table(value, field)
+    required(set(value) <= {"cidr", "prefix_length"}, field, "opción desconocida")
+    block = ipv4_cidr(value.get("cidr"), field + ".cidr")
+    prefix = value.get("prefix_length")
+    required(type(prefix) is int and block.prefixlen <= prefix <= 30,
+             field + ".prefix_length", f"se requiere un entero entre {block.prefixlen} y 30")
+    return value
+
+
 def load(path):
     try:
         with path.open("rb") as source:
@@ -160,6 +182,12 @@ def load(path):
     for key, default in {"max_ci_technical_retries": 2, "ci_retry_seconds": 60}.items():
         n = service.setdefault(key, default)
         required(type(n) is int and n >= 0, f"service.{key}", "se requiere un entero no negativo")
+
+    if "docker" in cfg:
+        docker = table(cfg["docker"], "docker")
+        required(set(docker) <= {"network_pool"}, "docker", "opción desconocida")
+        if "network_pool" in docker:
+            network_pool(docker["network_pool"])
 
     runner = table(cfg.get("runner"), "runner")
     string(runner.get("image"), "runner.image")

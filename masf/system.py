@@ -80,6 +80,7 @@ def command(
     combined=False,
     guard=None,
     on_stdout_line=None,
+    pass_fds=(),
 ):
     deadline = time.monotonic() + timeout
     with ExitStack() as stack:
@@ -132,6 +133,7 @@ def command(
                 text=True,
                 errors="replace",
                 start_new_session=True,
+                pass_fds=pass_fds,
             )
         )
         try:

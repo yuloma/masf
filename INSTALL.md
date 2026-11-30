@@ -28,6 +28,8 @@ Si has añadido capacidades, ejecuta las pruebas de aceptación del incremento c
 3. Respeta las asignaciones del operador. En una instalación nueva con Codex y Cursor disponibles, usa Codex para planificar e implementar y Cursor para revisar. Con un solo proveedor autorizado, asígnale los tres roles. Claude Code se puede elegir para cualquiera de ellos. Registra qué combinaciones se ejercitaron con cuentas reales.
 4. Configura el acceso a GitHub en el controlador y la autenticación de cada CLI en el runner que la ejecutará. Deben seguir disponibles al reiniciar el servicio. Ejecuta `doctor --offline`, `doctor` y `scan --dry-run` con la configuración efectiva. Comprueba que los checks del piloto pasan en la base antes de usar los agentes. Arranca una sola instancia de `serve` con reinicio configurado. Si ya está en marcha, reutiliza ese servicio y su estado.
 
+Si el Engine compartido tiene poca capacidad de redes automáticas, selecciona con el operador el rango IPv4 privado para `[docker.network_pool]`. Para el controlador contenedorizado, selecciona también `MASF_CONTROL_SUBNET` fuera de ese pool. Ejecuta `network-preflight` desde el host antes de arrancar y añade el [override de arranque](docs/docker.md#preparar-rangos-de-red) a todos los comandos del controlador. Conserva el mismo directorio de estado y las rutas de trabajos entre reinicios para recuperar las reservas y los perfiles congelados.
+
 En Docker, prepara las variables y el array Bash `control` de la guía, incluida la extensión del motor. Desde el checkout de MASF puedes arrancar y consultar el servicio con estos comandos.
 
 ```bash

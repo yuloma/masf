@@ -108,6 +108,13 @@ El manifiesto central conserva la misma ruta absoluta de trabajos dentro y fuera
 | `bash examples/docker/smoke-profile.sh` | Código 127 al invocar Docker. La prueba de PostgreSQL queda pendiente. |
 | `docker compose version` y comprobación de `/var/run/docker.sock` | El cliente y el socket local no estaban disponibles. Las ejecuciones con Engine desde ambos controladores quedan pendientes. |
 
+### Aceptación del pool de redes Compose
+
+- Validar con `doctor --offline` tanto los TOML legados como los que configuran `[docker.network_pool]`. Preparar en el host una subred del controlador fuera del pool mediante `network-preflight` y validar con `docker compose config --quiet` el manifiesto solo, con acceso al Engine y con la subred del controlador.
+- Ejecutar `python3 -m unittest discover -v`. El Engine simulado cubre IPAM previo, varias redes con `default` implícita, solapamientos, carrera de asignación, concurrencia, capacidad agotada, cancelación, timeout, arranque parcial y las ventanas de caída antes de crear y después de retirar la red.
+- Con las imágenes de prueba locales y `MASF_TEST_NETWORK_CONFIG` configurado, ejecutar `MASF_TEST_ENGINE=1 python3 -m unittest -v tests.test_engine tests.test_process_recovery.ComposeProcessRecovery` y `bash examples/docker/smoke-profile.sh`. Verificar dos procesos smoke simultáneos, redes y volúmenes aislados, el dato testigo y el retorno de los recursos propios a su nivel inicial. Para validar agotamiento automático real, repetir en un Engine de ensayo expresamente preparado y conservar el inventario y el resultado de base y candidato.
+- Validar el TOML de ejemplo con `tomllib` y el cambio con `git diff --check`. En la revisión del PR registrar los comandos, los resultados observados y las comprobaciones pendientes. Aplicar la política de revisión de riesgo e integración al cambio de redes y despliegue.
+
 ## I3 · Intercambiar los tres proveedores
 
 **Resultado para el operador.** Añadir Cursor CLI y Claude Code como adaptadores del mismo contrato. `plan`, `build` y `review` se asignan desde la configuración, con excepciones por repositorio. Un proveedor deshabilitado o sin roles asignados puede estar ausente de la instalación. La preparación del runner y las instrucciones de autenticación cubren los tres proveedores de forma independiente.
@@ -152,7 +159,7 @@ Para preparar I2, el siguiente agente debe poder partir del paquete y la cola en
 
 ## Verificación de esta implementación
 
-La suite de Python usa un remoto Git temporal y dobles de los proveedores y de GitHub. Comprueba la paginación, las claves por repositorio, el vencimiento de reservas, el rechazo de rutas protegidas y la recuperación del mismo candidato tras un 403 o una respuesta perdida del publicador. Las pruebas optativas con Engine ejecutan dos proyectos Compose independientes, comprueban el código de un comando fallido y recuperan volúmenes tras una limpieza interrumpida. Los valores opcionales `MASF_SMOKE_BASE_SUBNET` y `MASF_SMOKE_CANDIDATE_SUBNET` deben preservar el dato de control y permitir retirar ambos proyectos al finalizar. [Comandos de aceptación](docker.md#autenticación-y-diagnóstico).
+La suite de Python usa un remoto Git temporal y dobles de los proveedores y de GitHub. Comprueba la paginación, las claves por repositorio, el vencimiento de reservas, el rechazo de rutas protegidas y la recuperación del mismo candidato tras un 403 o una respuesta perdida del publicador. Las pruebas optativas con Engine ejecutan dos proyectos Compose independientes, comprueban el código de un comando fallido y recuperan volúmenes tras una limpieza interrumpida. Las pruebas optativas y el smoke usan un TOML común mediante `MASF_TEST_NETWORK_CONFIG`. [Comandos de aceptación](docker.md#autenticación-y-diagnóstico).
 
 ## Regresiones de operación autónoma
 
@@ -180,10 +187,11 @@ Para interrumpir un check real dentro de Compose, usa un Docker Engine local con
 MASF_TEST_ENGINE=1 python3 -m unittest tests.test_process_recovery.ComposeProcessRecovery -v
 ```
 
-Si el Engine ha agotado sus pools automáticos, el harness acepta las mismas variables de subred que el smoke. El proyecto de control usa `MASF_SMOKE_BASE_SUBNET` y los checks usan `MASF_SMOKE_CANDIDATE_SUBNET`; la recuperación debe retirar el check anterior antes de reutilizar su subred. Ambas subredes deben estar libres.
+Si el Engine ha agotado sus pools automáticos, usa el mismo TOML que el smoke mediante `MASF_TEST_NETWORK_CONFIG`. El proyecto de control y las comprobaciones reciben bloques independientes del rango. La recuperación debe retirar el check anterior antes de reutilizar su subred.
 
 ```bash
-MASF_SMOKE_BASE_SUBNET=10.253.248.0/28 MASF_SMOKE_CANDIDATE_SUBNET=10.253.248.16/28 MASF_TEST_ENGINE=1 python3 -m unittest tests.test_process_recovery.ComposeProcessRecovery -v
+MASF_TEST_NETWORK_CONFIG=/ruta/privada/network-test.toml MASF_TEST_ENGINE=1 \
+  python3 -m unittest tests.test_process_recovery.ComposeProcessRecovery -v
 ```
 
 El caso Compose espera una señal escrita por el check dentro del contenedor antes de matar el controlador. Después cambia el volumen declarado en el perfil del operador. El reemplazo retira el proyecto anterior con el manifiesto congelado, completa el check en un proyecto nuevo y retira sus recursos y su journal. La espera del reemplazo exige la señal de un checkout asociado a un journal distinto. La señal anterior permanece en su checkout tras la caída. Un proyecto Compose de control conserva su contenedor, su red y el dato guardado en su volumen durante y después de la recuperación.

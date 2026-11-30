@@ -11,7 +11,8 @@ from urllib.parse import urlencode
 
 from . import checks, ci, integration, providers
 from .evidence import agent_explanation, digest, explanation, model, provenance, timestamp, usage, write_artifact
-from .queue import api, interrupt_stages, latest, record_stage, require_lease, retry_delay, save, stage_attempts
+from .network_pool import NetworkFailure, Reservations
+from .queue import api, interrupt_stages, latest, lease_active, record_stage, require_lease, retry_delay, save, stage_attempts
 from .recovery import BudgetExhausted, RecoverableFailure, limit, reserve, wait
 from .system import ProcessError, TaskStopped, clean, command, docker_env, filtered
 
@@ -50,6 +51,15 @@ class Worker:
         self.url = f"https://github.com/{job['slug']}.git"
         self.next_admission = 0
         self.owner = job.setdefault("owner", uuid.uuid4().hex)
+        self.network_job = {"repo_id": job["repo_id"], "number": job["number"]}
+        self.network_reservations = Reservations(state, docker_env(), active=self.network_lease_active)
+
+    def network_lease_active(self, reservation):
+        identity = reservation["job"]
+        attempt = reservation["attempt"]
+        return bool(self.db is not None and identity and attempt
+                    and (identity != self.network_job or attempt != self.job.get("attempt"))
+                    and lease_active(self.db, identity | {"attempt": attempt}))
 
     def update(self, state, **fields):
         save(self.db, self.job, state, **fields)
@@ -187,6 +197,9 @@ class Worker:
             report = checks.verify(
                 repo, self.config, workspace, sha, folder, self.owner,
                 self.cfg["service"]["step_timeout_seconds"], guard=self.guard,
+                policy=self.cfg.get("docker", {}).get("network_pool"),
+                reservations=self.network_reservations, job=self.network_job, attempt=self.job.get("attempt"),
+                verification=stage["id"],
             )
             stage["result"] = report
             if not report["passed"]:
@@ -280,13 +293,21 @@ class Worker:
         return ci.scope(self.db, self.job, api)
 
     def recover(self):
+        require_lease(self.db, self.job)
         ids = command(
             ["docker", "ps", "-aq", "--filter", "label=masf.owner=" + self.owner],
             env=docker_env(),
         ).split()
         if ids:
             command(["docker", "rm", "-f", *ids], env=docker_env())
+        self.network_reservations.reconcile(
+            checks.remove_profiles, job=self.network_job, strict=True, run=command,
+            guard=lambda: require_lease(self.db, self.job),
+        )
         for file in self.evidence.glob("*/cleanup.json"):
+            require_lease(self.db, self.job)
+            if file.with_name("network.lock").exists():
+                raise NetworkFailure("network_journal_missing", "Restaura el registro de reservas antes de limpiar el proyecto")
             stop, workspace = json.loads(file.read_text())
             command(stop, env=docker_env() | {"MASF_WORKSPACE": workspace})
             checks.remove_profiles(stop, Path(workspace))

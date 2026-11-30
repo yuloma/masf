@@ -412,3 +412,100 @@ La intervención posterior integró la base vigente y actualizó el harness al c
 ## Aceptación real de la revisión de integración
 
 Pendiente de una ejecución autorizada del piloto. Registra la política externa, el proveedor y modelo comunicados, los SHA de base y head, el CI citado, la decisión de integración y cualquier despliegue observado. Con la operación de merge de GitHub disponible, la expectativa es una intervención por falta de una precondición sobre la base. Las pruebas locales del ciclo automático usan un adaptador simulado con condición sobre ambas referencias.
+
+## Validación de ub-mode durante el desarrollo
+
+Las pruebas de adaptadores usan simulaciones de Codex, Cursor y Claude Code con
+una skill fixture. Las pruebas del controlador usan repositorios Git temporales,
+un proveedor de prueba y respuestas simuladas de GitHub y de las herramientas.
+La simulación cubre el transporte de Cursor por archivo, el de Codex y Claude
+Code por stdin, el rechazo de recursos manipulados, los umbrales de los informes
+y los estados de error. En esta intervención se ejecutaron las pruebas de
+comportamiento de las cuatro variantes del fixture Python en copias exportadas
+sin `.git`. Pasaron las cuatro. La ejecución real de los tres controles en
+runner y Compose requiere una imagen local con el adaptador y las dependencias
+fijadas. Las ejecuciones reales de Codex, Cursor y Claude Code con la skill
+original también quedan pendientes. En el piloto registra por separado el
+intento, el SHA, la identidad del recurso, las versiones de las herramientas
+y las referencias a los informes.
+
+Resultado local del intento del 26-11-2026:
+
+- `python3 -m unittest discover -v` contó 195 pruebas. Pasaron 180 y se
+  omitieron 15 por sus requisitos de entorno. El diagnóstico con y sin red
+  se probó mediante fixtures y sustitutos locales. Una prueba preparó el
+  paquete desde objetos Git locales de prueba y rechazó una revisión ausente.
+- `MASF_TEST_ENGINE=1 python3 -m unittest tests.test_engine tests.test_process_recovery.ComposeProcessRecovery -v`
+  ejecutó 11 pruebas. Pasaron dos y nueve dieron error porque no existe el
+  binario `docker`. La prueba optativa `tests.test_ub_engine` se detuvo en
+  `docker image inspect` por el mismo motivo, antes de iniciar los controles.
+  También quedaron bloqueados `bash examples/docker/smoke-profile.sh` y
+  `docker compose config`. El entorno carece de socket local de Docker.
+- El `doctor --offline` del paquete de trabajo falla con el diagnóstico
+  esperado de `manifest.json` ausente. Los objetos Git de la revisión upstream
+  fijada no estaban disponibles localmente. El wheel no pudo construirse e
+  instalarse porque faltan `pip`, `setuptools` y `wheel`.
+- Los TOML pasan `tomllib` y se pudo leer la estructura de los YAML locales.
+  `git diff --check` requiere los metadatos Git ausentes en este workspace.
+  La comprobación de espacios con `git diff --no-index --check` sobre los
+  archivos editados no informó problemas.
+
+### Recuperación del trabajo #46 (30-11-2026)
+
+Se recuperó el candidato `3a2b7af` del almacén del trabajo y se hizo rebase
+sobre `c86c6f3` de `main`. La resolución conserva el pool de redes Docker y los
+controles de ub-mode. La limpieza del checkout espera a que terminen los
+reintentos de asignación de red; una regresión simulada cubre esa combinación.
+
+Se empaquetaron `SKILL.md`, `README.md`, `LICENSE` y el manifiesto desde los
+objetos Git originales de `unclebob/ub-mode@3da62bf3fcfd2034de41f30d920d2739e566171f`.
+El `doctor --offline` del checkout y de un wheel instalado validó ese paquete.
+El contenido no se descargará durante los trabajos.
+
+Para el siguiente intento se preparó la imagen local exclusiva
+`masf-runner:issue46-bootstrap`, que conserva las CLIs del runner y añade las
+fuentes de las tres herramientas en `/opt/masf-tools/upstream`, sus revisiones
+fijadas en `masf/ub_mode.py`, las dependencias Python fijadas y el parser Python
+precargado. Se comprobó el parser con usuario sin privilegios, HOME vacío,
+sistema de archivos de solo lectura y red desactivada. Esta imagen permite
+completar el adaptador; todavía no acredita la ejecución integrada de los tres
+controles en runner y Compose. La receta, las fuentes y los logs se conservan
+como evidencia privada de la intervención. El candidato no se ha instalado
+como controlador operativo.
+
+### Verificación local del adaptador del trabajo #46
+
+Se añadieron el adaptador y su receta bajo `tools/ub-mode`. En el entorno local
+del intento se verificaron las huellas de los tres paquetes de la imagen
+bootstrap y el parser con un caché de solo lectura y HOME vacío.
+`MASF_UB_MODE_TEST_ADAPTER` habilitó el fixture sobre copias exportadas de Git
+sin `.git`. Se observaron el caso aprobado y los bloqueos independientes por
+CRAP igual a 10, similitud igual a 0,8 con un archivo fuera del diff, un
+mutante superviviente y un sitio sin cubrir. Las pruebas locales también
+verificaron concurrencia, baseline fallido, cobertura ausente, timeout,
+comando ausente, presupuesto de sitios y discrepancia entre un archivo y el
+blob del SHA candidato. La instrumentación usó el paquete fijado aunque el
+checkout incluyera módulos llamados `coverage.py` y `sitecustomize.py`.
+
+Se construyó el wheel sin red y se instaló en un entorno virtual aparte.
+`doctor --offline` pasó desde el checkout y desde el wheel instalado con
+`SKILL.md`, `README.md`, `LICENSE`, `adaptation.md` y `manifest.json`. Los TOML
+pasaron `tomllib`. La lectura local de YAML y la comprobación de espacios con
+`git diff --no-index --check` sobre los archivos editados pasaron.
+`python3 -m unittest discover -v` contó 228 pruebas, con 197 aprobadas y 31
+omitidas. Con el adaptador local habilitado pasaron 200 y se omitieron 28.
+Las simulaciones de los tres proveedores comprobaron el transporte del
+`SKILL.md` original verificado.
+
+El workspace carece de `.git`, así que aquí quedan pendientes el rebase y
+`git diff --check` respecto a la rama. El entorno también carece del ejecutable
+`docker` y de socket local. Las pruebas con `MASF_TEST_ENGINE=1`,
+`bash examples/docker/smoke-profile.sh`, la construcción de la imagen del
+adaptador y `docker compose config` quedaron bloqueadas con un diagnóstico de
+binario ausente. El fixture real de runner y Compose se detuvo en
+`docker image inspect`, antes de ejecutar los controles. La reconstrucción
+desde clones y wheels locales queda pendiente porque aquí solo se dispuso del
+entorno bootstrap instalado, las fuentes exportadas y el caché del parser.
+El smoke de la recuperación anterior corresponde a la versión previa al
+adaptador. La aceptación del adaptador en runner y Compose y las ejecuciones
+reales de Codex, Cursor y Claude Code quedan pendientes en el host del piloto.

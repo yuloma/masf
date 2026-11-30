@@ -77,6 +77,32 @@ def check_report(value):
     commands = [fields(item, "code seconds") for item in items(value.get("commands"))]
     return fields(value, "sha passed failure_kind retryable stage_attempt service profile_sha256") | {
         "commands": commands,
+        **({"ub_mode": fields(value["ub_mode"], "status paths")
+            | {"findings": control_findings(value["ub_mode"].get("findings"))}}
+           if mapping(value.get("ub_mode")) else {}),
+    }
+
+
+def control_findings(value):
+    return [fields(item, "tool path site status score left right similarity start end line") | {
+                key: [scalar(line) for line in items(mapping(item).get(key))[:2]]
+                for key in ("left_lines", "right_lines")
+            }
+            for item in items(value)[:100]]
+
+
+def control_report(value):
+    scope = mapping(value.get("scope"))
+    return fields(value, "status") | {
+        "scope": fields(scope, "base input_sha candidate") | {
+            "changes": [fields(item, "status path previous_path") for item in items(scope.get("changes"))[:100]],
+            "changed": strings(items(scope.get("changed"))[:100]),
+            "unsupported": strings(items(scope.get("unsupported"))[:100]),
+        },
+        "tools": fields(value.get("tools"), "crapper dryer mutator"),
+        "findings": control_findings(value.get("findings")),
+        "prior_debt": control_findings(value.get("prior_debt")),
+        "equivalent": control_findings(value.get("equivalent")),
     }
 
 
@@ -161,6 +187,17 @@ def stage(value):
     public["usage"] = usage(value.get("usage"), active=active, applicable=applicable)
     public["explanation"] = explanation(value.get("explanation"), active=active)
     public["provenance"] = fields(value.get("provenance"), "engine policy")
+    policy = mapping(value.get("ub_mode"))
+    if policy:
+        identity = mapping(policy.get("identity"))
+        public["ub_mode"] = {
+            "identity": fields(identity, "origin commit sha256") | {
+                "adaptation": fields(identity.get("adaptation"), "version sha256"),
+                "tools": fields(identity.get("tools"), "crapper dryer mutator"),
+            },
+            "delivery": fields(policy.get("delivery"), "transport status") if policy.get("delivery") else None,
+            "declared": mapping(policy.get("declaration")).get("activated") is True,
+        }
     public["result"] = stage_result(value.get("role"), value.get("result"))
     for key, names in (("ci_origin", "id pr sha"), ("ci_result", "pr sha")):
         public[key] = fields(value[key], names) if mapping(value.get(key)) else None

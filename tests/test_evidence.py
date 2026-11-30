@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from masf import cli, providers, queue
+from masf import cli, providers, queue, ub_mode
+from tests.fixtures.ub_mode import TEST_COMMIT, write_bundle
 from masf.recovery import RecoverableFailure
 from masf.system import CommandTimeout, ProcessError
 from masf.worker import Worker
@@ -15,6 +16,8 @@ class StageEvidence(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.enterContext(patch.object(ub_mode, "RESOURCE", write_bundle(self.root / "ub-mode")))
+        self.enterContext(patch.object(ub_mode, "COMMIT", TEST_COMMIT))
         self.db = queue.connect(self.root)
         self.addCleanup(self.db.close)
         self.repo = {"slug": "org/repo", "enabled": True, "label": "ready",

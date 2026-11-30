@@ -146,13 +146,13 @@ class ComposeAllocation(unittest.TestCase):
         patches.enter_context(patch("masf.checks.command", self.engine))
         patches.enter_context(patch("masf.network_pool.command", self.engine))
 
-    def run_profile(self, stage, *, policy=POOL, timeout=3, guard=None):
+    def run_profile(self, stage, *, policy=POOL, timeout=3, guard=None, discard_workspace=False):
         workspace = self.root / stage
         workspace.mkdir()
         return verify(self.repo, self.root / "factory.toml", workspace, stage,
                       self.root / f"evidence-{stage}", "owner", timeout,
                       policy=policy, reservations=self.reservations, job=self.job,
-                      attempt="current", guard=guard)
+                      attempt="current", guard=guard, discard_workspace=discard_workspace)
 
     def recover(self):
         self.reservations.reconcile(remove_profiles, strict=True, run=self.engine)
@@ -200,6 +200,21 @@ class ComposeAllocation(unittest.TestCase):
         self.assertNotEqual(retry["network_pool"]["subnets"], result["network_pool"]["subnets"])
         self.assertEqual(set(self.engine.networks), {"other_default"})
         self.assertFalse(list(self.reservations.records()))
+
+    def test_discard_waits_for_network_retry_to_finish(self):
+        self.engine.collision = True
+        workspace = self.root / "discard-race"
+
+        def check_checkout():
+            self.assertTrue(workspace.is_dir())
+            return ""
+
+        self.engine.exec_hook = check_checkout
+        result = self.run_profile("discard-race", discard_workspace=True)
+        self.assertTrue(result["passed"])
+        self.assertFalse(workspace.exists())
+        self.assertFalse(list(self.reservations.records()))
+        self.assertEqual(set(self.engine.networks), {"other_default"})
 
     def test_small_pool_wait_is_bounded_and_protects_live_reservation(self):
         policy = {"cidr": "10.250.0.0/30", "prefix_length": 30}

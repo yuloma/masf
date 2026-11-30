@@ -268,6 +268,9 @@ def validate_repo(repo, field, global_routes, providers, runner_image, directory
             for arg_index, arg in enumerate(command):
                 string(arg, f"{command_field}[{arg_index}]")
 
+    if "ub_mode" in repo:
+        validate_ub_mode(repo["ub_mode"], field + ".ub_mode")
+
     paths_field = field + ".protected_paths"
     for index, value in enumerate(array(repo.get("protected_paths", []), paths_field)):
         string(value, f"{paths_field}[{index}]")
@@ -281,6 +284,39 @@ def validate_repo(repo, field, global_routes, providers, runner_image, directory
                 ]
             except OSError as exc:
                 raise ConfigError(f"Configuración inválida: {field}.compose: no se pudo leer el perfil") from exc
+
+
+def validate_ub_mode(value, field):
+    policy = table(value, field)
+    defaults = {"timeout_seconds": (120, 3600), "processes": (64, 1024),
+                "max_changed_paths": (50, 1000), "max_comparison_paths": (2000, 20000),
+                "max_mutation_sites": (500, 20000)}
+    keys = {"command", "test_command", "suffixes", "exclude", "equivalent", *defaults}
+    required(set(policy) <= keys, field, "opción de ub-mode desconocida")
+    for key in ("command", "test_command"):
+        name = field + "." + key
+        argv = array(policy.get(key), name)
+        required(argv, name, "se requiere un comando aprobado")
+        for arg in argv:
+            string(arg, name)
+            required("\0" not in arg, name, "argumento inválido")
+    executable = Path(policy["command"][0])
+    tool_home = Path("/opt/masf-tools")
+    required(executable != tool_home and executable.is_relative_to(tool_home) and ".." not in executable.parts,
+             field + ".command", "se requiere un ejecutable en /opt/masf-tools")
+    for key, (default, maximum) in defaults.items():
+        number = policy.setdefault(key, default)
+        required(type(number) is int and 0 < number <= maximum, field + "." + key,
+                 f"se requiere un entero entre 1 y {maximum}")
+    suffixes = array(policy.setdefault("suffixes", [".py"]), field + ".suffixes")
+    required(suffixes and all(isinstance(item, str) and re.fullmatch(r"\.[a-z0-9]+", item)
+                              for item in suffixes), field + ".suffixes", "extensiones inválidas")
+    for key in ("exclude", "equivalent"):
+        for path, reason in table(policy.setdefault(key, {}), field + "." + key).items():
+            required(path and not path.startswith("/") and ".." not in path.split("/"),
+                     field + "." + key, "se requiere una ruta o patrón relativo")
+            required(isinstance(reason, str) and 0 < len(reason.strip()) <= 500,
+                     field + "." + key, "se requiere un motivo verificable")
 
 
 def validate_merge_policy(value, field):

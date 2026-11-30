@@ -248,3 +248,40 @@ SQLite, los archivos de evidencia y los resúmenes publicados filtran los campos
 ## Referencia de diseño
 
 La fábrica v2 de ZazenCodes documenta un flujo de issues, agentes por rol, checks y PR. MASF adopta esas ideas con orquestación central, una implementación propia y proveedores sustituibles. Esta especificación se ha redactado para MASF. El proyecto de referencia declara GPLv3. Si se decide incorporar material de allí, se debe identificar el archivo, la revisión y su licencia antes de integrarlo. [Diseño original, revisión fijada](https://github.com/zazencodes/zazencodes-season-3/blob/de4598a8fab54425366952d886bbdb083f075af6/src/software-factory-claude-code-v2/DESIGN.md) · [Licencia del original](https://github.com/zazencodes/zazencodes-season-3/blob/de4598a8fab54425366952d886bbdb083f075af6/src/software-factory-claude-code-v2/LICENSE).
+
+## Política de implementación ub-mode
+
+El controlador entrega a plan, build y review el texto íntegro del recurso
+verificado y su adaptación. Antes de editar, build activa la política y devuelve
+el resultado JSON v1 con una declaración `ub_mode`. Las acciones incluyen el acto,
+su motivo breve y referencias observables. TDD queda registrado como `observed`
+con el fallo esperado y la prueba posterior, `limited` con el límite y la
+verificación aprobada, o `not_applicable` con su motivo. El controlador conserva
+los commits, la publicación y la limpieza. La entrega por transporte y la
+declaración del agente se registran independientemente de los checks.
+
+El trabajo fija la identidad del recurso y de la adaptación antes de implementar.
+Un checkpoint anterior solo puede reutilizar su resultado si coinciden el SHA
+de entrada, el contexto de trabajo, la identidad fijada y la evidencia de entrega
+y una declaración válida según el contrato estructurado. Los registros
+históricos conservan la evidencia existente. Si se reanuda un candidato
+pendiente de publicar con checks que carecen de la evidencia de ub-mode, el
+controlador vuelve a comprobar el mismo SHA y somete el resultado a revisión.
+
+Los controles del candidato usan el diff acumulado entre base y candidato en el
+almacén Git y registran también el SHA de entrada al intento. Se envían rutas
+explícitas, rangos de líneas e identificadores de blob al entorno de
+comprobación. El adaptador Python comprueba que los archivos analizados
+corresponden al candidato. Altas y archivos que
+entran en el ámbito se evalúan completos. Un renombrado de contenido idéntico
+dentro del mismo ámbito solo cambia la ruta de comparación. Se registran las
+eliminaciones sin analizar archivos ausentes. Dryer compara con el resto del
+código del ámbito y distingue deuda que queda fuera de los rangos modificados.
+CRAP debe ser menor que 10 con cobertura válida. Las duplicaciones desde 0,8 y
+los sitios de mutación supervivientes o sin cubrir bloquean la aprobación, salvo
+las equivalencias registradas por el operador. Un ámbito sin código aplicable,
+un lenguaje sin cobertura del perfil y un fallo técnico tienen estados propios.
+El adaptador Python usa el comando de pruebas aprobado con cobertura medida en
+una copia privada y ejecuta cada mutante en una copia independiente. Los
+informes registran la identidad efectiva de las herramientas y del parser,
+junto al alcance y los resultados de cada control.

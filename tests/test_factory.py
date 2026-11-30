@@ -15,7 +15,8 @@ from threading import Event
 from unittest.mock import patch
 from urllib.parse import quote
 
-from masf import config, providers, queue, worker
+from masf import config, providers, queue, ub_mode, worker
+from tests.fixtures.ub_mode import DECLARATION, TEST_COMMIT, observe_delivery, write_bundle
 from masf.system import ProcessError, command
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,9 @@ class TemporaryTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.enterContext(patch.object(ub_mode, "RESOURCE", write_bundle(self.root / "ub-mode")))
+        self.enterContext(patch.object(ub_mode, "COMMIT", TEST_COMMIT))
+
         self.cfg = config.load(CONFIG)
         self.repo = self.cfg["repositories"][0]
         self.repo["enabled"] = True
@@ -325,13 +329,14 @@ class Delivery(TemporaryTest):
         self, role, job, cfg, workspace, inputs, owner, *, guard=None, on_activity=None
     ):
         self.roles.append(role)
+        observe_delivery(job, on_activity)
         if role == "plan":
             result = {"criteria": ["AC1 greet"]}
         elif role == "build":
             file = workspace / self.changed
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(str(len(self.roles)))
-            result = {"changes": ["AC1"]}
+            result = {"changes": ["AC1"], "ub_mode": DECLARATION}
         else:
             self.assertIn("diff", inputs)
             self.assertEqual(inputs["checks"]["sha"], inputs["sha"])
@@ -350,6 +355,8 @@ class Delivery(TemporaryTest):
             sha=sha,
             passed=not failed,
             commands=[{"argv": ["test"], "code": int(failed)}],
+            **({"ub_mode": {"status": "not_applicable", "configuration": worker.digest({})}}
+               if sha != self.base and not failed else {}),
         )
 
     def api(self, endpoint, *opts, stdin=None):
@@ -388,6 +395,79 @@ class Delivery(TemporaryTest):
         self.assertEqual(self.roles, ["plan", "build", "build", "review"])
         self.assertEqual(self.job["state"], "pr_open")
 
+    def test_resume_rechecks_legacy_candidate_without_ub_mode_report(self):
+        self.changed = "greeting.txt"
+
+        def interrupted(role, *args, **kwargs):
+            if role == "review":
+                raise KeyboardInterrupt("interrupted before review")
+            return self.agent(role, *args, **kwargs)
+
+        def legacy_check(sha):
+            report = self.check(sha)
+            report.pop("ub_mode", None)
+            return report
+
+        with (patch.object(providers, "invoke", interrupted),
+              patch.object(self.worker, "test", legacy_check)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.worker.process()
+        candidate = self.job["candidate"]
+        self.assertTrue(self.job["checks"]["passed"])
+        self.assertNotIn("ub_mode", self.job["checks"])
+
+        with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
+              patch.object(worker.checks, "command", return_value="")):
+            self.worker.process()
+        self.assertEqual(self.job["published_head"], candidate)
+        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "not_applicable")
+        self.assertEqual(self.roles, ["plan", "build", "review"])
+        self.assertEqual(len(self.prs), 1)
+
+    def test_ub_mode_controls_use_candidate_sha_and_publish_distinct_evidence(self):
+        self.changed = "app.py"
+        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/ub-mode-check"], "test_command": ["test"]}
+        observed = []
+        toolchain = {"tools": ub_mode.TOOLS, "adapter_sha256": "a" * 64}
+
+        def docker(argv, **options):
+            if argv[-1] != "/opt/masf-tools/ub-mode-check":
+                return ""
+            request = json.loads(options["stdin"])
+            report = {key: request[key] for key in ("version", "run", "scope", "tools")}
+            report["toolchain"] = toolchain
+            observed.append(request)
+            if request["mode"] == "preflight":
+                report.update(available=True)
+            else:
+                self.assertEqual(request["scope"]["changed"], ["app.py"])
+                self.assertEqual(request["scope"]["input_sha"], self.base)
+                report.update(
+                    baseline="passed",
+                    crapper={"coverage": {"app.py": 1},
+                             "metrics": [{"path": "app.py", "site": "module", "score": 1, "start": 1, "end": 1}]},
+                    dryer={"scanned": ["app.py"], "duplicates": []},
+                    mutator={"baseline": "passed",
+                             "sites": [{"path": "app.py", "site": "constant", "status": "killed", "line": 1}]},
+                )
+            return json.dumps(report)
+
+        with patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)), \
+                patch.object(worker.checks, "command", side_effect=docker):
+            self.worker.process()
+
+        self.assertEqual([request["mode"] for request in observed], ["preflight", "check"])
+        sha = self.job["published_head"]
+        self.assertEqual(observed[-1]["scope"]["candidate"], sha)
+        report = self.job["checks"]["ub_mode"]
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["toolchain"], toolchain)
+        self.assertTrue((self.worker.evidence / report["artifact"]).is_file())
+        self.assertIn("Entrega del controlador: transport_completed", self.prs[0]["body"])
+        self.assertIn("Activación declarada: sí", self.prs[0]["body"])
+        self.assertIn("Controles observados: passed", self.prs[0]["body"])
+        self.assertIn(f"/commit/{sha}", self.prs[0]["body"])
+
     def test_review_retry(self):
         self.reject_review = True
         self.worker.process()
@@ -414,7 +494,8 @@ class Delivery(TemporaryTest):
         def build_with_codex(workspace, inputs):
             self.assertEqual(inputs["plan"], plan)
             (workspace / "greeting").write_text("Hello\n")
-            return {"version": 1, "summary": "Added greeting", "changes": ["AC1 Say hello"]}
+            return {"version": 1, "summary": "Added greeting", "changes": ["AC1 Say hello"],
+                    "ub_mode": DECLARATION}
 
         def review_with_cursor(workspace, inputs):
             stored = json.loads(self.worker.db.execute("SELECT data FROM jobs").fetchone()[0])
@@ -433,6 +514,7 @@ class Delivery(TemporaryTest):
         adapters = {"claude": plan_with_claude, "codex": build_with_codex, "cursor": review_with_cursor}
 
         def invoke(role, job, cfg, workspace, inputs, owner, **kwargs):
+            observe_delivery(job, kwargs.get("on_activity"))
             provider = job["repo"]["routing"][role]
             return {"provider": provider, "result": adapters[provider](workspace, inputs)}
 
@@ -1311,6 +1393,7 @@ class Delivery(TemporaryTest):
         if role != "build":
             return self.agent(role, job, cfg, workspace, inputs, owner, **kwargs)
         self.roles.append(role)
+        observe_delivery(job, kwargs.get("on_activity"))
         recovery = inputs["recovery"]
         self.assertEqual(recovery["type"], "base_conflict")
         self.assertEqual(recovery["paths"], ["README"])
@@ -1321,7 +1404,7 @@ class Delivery(TemporaryTest):
         self.assertTrue((workspace / "base-feature").is_file())
         self.assertFalse((workspace / ".git").exists())
         (workspace / "README").write_text("2\n" + (workspace / "base-feature").read_text() + "\n")
-        return {"result": {"changes": ["AC1"]}, "provider": "test",
+        return {"result": {"changes": ["AC1"], "ub_mode": DECLARATION}, "provider": "test",
                 "model": {"name": "fixture-model", "availability": "available"}}
 
     def test_open_pr_content_conflict_same_pr_evidence_and_new_ci(self):
@@ -1493,9 +1576,10 @@ class Delivery(TemporaryTest):
 
         self.open_conflicting_pr()
 
-        def leave_markers(role, *args, **kwargs):
+        def leave_markers(role, job, *args, **kwargs):
             self.assertEqual(role, "build")
-            return {"result": {"changes": ["AC1"]}}
+            observe_delivery(job, kwargs.get("on_activity"))
+            return {"result": {"changes": ["AC1"], "ub_mode": DECLARATION}}
 
         with patch.object(providers, "invoke", leave_markers):
             self.assertEqual(self.ci_tick(), 1)
@@ -2426,6 +2510,30 @@ class Delivery(TemporaryTest):
         self.assertEqual(self.ci_job()["state"], "pr_open")
         self.assertEqual(self.ci_job()["ci_rounds"], 1)
         self.assertEqual(self.roles.count("build"), 2)
+
+    def test_ci_legacy_checkpoint_requires_build_without_counting_a_new_round(self):
+        self.open_ci_pr()
+        original = worker.Worker.git
+
+        def crash_after_build(instance, *args, **kwargs):
+            if args[0] == "add" and (instance.job.get("build_workspace") or {}).get("result"):
+                raise KeyboardInterrupt("simulated abrupt exit")
+            return original(instance, *args, **kwargs)
+
+        with patch.object(worker.Worker, "git", crash_after_build):
+            with self.assertRaises(KeyboardInterrupt):
+                self.ci_tick()
+        job = self.ci_job()
+        checkpoint = job["build_workspace"]
+        del checkpoint["result"]["ub_mode"]
+        queue.save(self.worker.db, job, "building", build_workspace=checkpoint)
+        self.assertEqual(self.ci_tick(), 0)
+        repaired = self.ci_job()
+        self.assertEqual(repaired["state"], "pr_open")
+        self.assertEqual(repaired["ci_rounds"], 1)
+        self.assertEqual(self.roles.count("build"), 3)
+        self.assertEqual(repaired["build"]["ub_mode"]["identity"], repaired["ub_mode_policy"])
+        self.assertEqual(len(self.prs), 1)
 
     def test_ci_restart_after_push_waits_for_confirmation(self):
         self.open_ci_pr()

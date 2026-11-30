@@ -7,7 +7,9 @@ import threading
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
-from masf import checks, cli, providers, queue, worker
+from masf import checks, cli, providers, queue, ub_checks, ub_mode, worker
+from masf.evidence import digest, write_artifact
+from tests.fixtures.ub_mode import DECLARATION, TEST_COMMIT, observe_delivery, write_bundle
 from masf.system import command
 
 root = Path(os.environ["CRASH_ROOT"])
@@ -73,11 +75,12 @@ def append(name, value):
 def invoke(role, job, cfg, workspace, inputs, owner, *, guard=None, on_activity=None):
     sha = inputs["sha"]
     append("calls.jsonl", [role, sha])
+    observe_delivery(job, on_activity)
     if role == "plan":
         result = {"criteria": ["AC1 Add the greeting"]}
     elif role == "build":
-        (workspace / "greeting").write_text("Hello\n")
-        result = {"changes": ["AC1 Added the greeting"]}
+        (workspace / "greeting.txt").write_text("Hello\n")
+        result = {"changes": ["AC1 Added the greeting"], "ub_mode": DECLARATION}
     else:
         assert role == "review", role
         assert "+Hello" in inputs["diff"], inputs["diff"]
@@ -94,14 +97,25 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None, 
         )
     (argv,) = repo["checks"]
     output = command(argv, cwd=workspace, timeout=10, guard=guard)
-    return {
+    record = {
         "sha": sha,
         "passed": True,
         "commands": [{"argv": argv, "code": 0, "log": output}],
     }
+    if quality := options.get("quality"):
+        selection, preflight = quality
+        assert not preflight and not selection["changed"] and not selection["unsupported"]
+        report = ub_checks.run({}, selection, None, None)
+        folder.mkdir()
+        write_artifact(folder / "ub-mode.json", report)
+        record["ub_mode"] = {"status": report["status"], "configuration": digest({}),
+                             "artifact": f"{folder.name}/ub-mode.json"}
+    return record
 
 
 if __name__ == "__main__":
+    ub_mode.COMMIT = TEST_COMMIT
+    ub_mode.RESOURCE = write_bundle(root / f"ub-mode-{os.getpid()}")
     cli.claim = claim
     worker.Worker.git = git
     queue.command = worker.command = local_command

@@ -266,3 +266,97 @@ Con un Engine local en Linux y la imagen del controlador disponible, ejecuta el 
 8. Ejecuta `python3 -m unittest discover -v` y carga `examples/factory.toml` con `masf.config.load`. La ejecución real del piloto se registra por separado. La integración observada acredita un merge. La configuración indica si el repositorio lo utiliza como disparador de despliegue.
 
 La aceptación local de las mutaciones requiere el simulador con precondición sobre ambas referencias. En GitHub queda pendiente disponer de una operación con esa garantía para activar el merge automático.
+
+## Adaptador de controles de ub-mode
+
+Configura `repositories.ub_mode.command` como argv de un ejecutable preparado
+bajo `/opt/masf-tools` y `test_command` como el argv de las pruebas aprobadas.
+Las extensiones por defecto son `[".py"]`. Los límites predeterminados son 120
+segundos, 64 procesos, 50 rutas cambiadas, 2000 rutas de comparación y 500 sitios
+de mutación. El plazo de etapa puede acortar el de los controles. El perfil
+puede justificar exclusiones por patrón relativo y mutantes equivalentes
+supervivientes por clave `ruta:sitio`. Cada entrada requiere un motivo verificable.
+
+El controlador envía una petición JSON v1 por stdin y espera un objeto JSON por
+stdout. En `preflight` el adaptador comprueba ejecutables y revisiones y devuelve
+`available: true` cuando estén disponibles. En `check` recibe el alcance con
+`changed`, `ranges`, `comparison` y los identificadores Git de los blobs en
+`blobs`, el comando de pruebas, los umbrales y los
+presupuestos. Respeta `max_mutation_sites` antes de ejecutar mutantes. Usa
+directorios efímeros propios para informes y workers. Un error de herramienta se
+comunica con código distinto de cero. El informe devuelve `version`, `run`,
+`scope` y `tools` de la petición para verificar la correlación. Si hay código de
+salida distinto de cero, el controlador registra el fallo y conserva el informe
+solo si está vinculado a esa petición. En el diagnóstico, un informe vinculado
+con `available: false` registra la falta de herramienta. Para un análisis
+completo debe incluir:
+
+- `baseline` con el resultado de las pruebas aprobadas y `crapper` con
+  `coverage` por archivo y `metrics` con `path`, `site`, `score`, `start` y `end`.
+- `dryer` con las rutas comparadas en `scanned` y `duplicates` con `left`,
+  `right`, `left_lines`, `right_lines` y `similarity`.
+- `mutator` con `baseline` y `sites` con `path`, `line`, `site` y `status`
+  (`killed`, `survived` o `uncovered`).
+
+El adaptador Python usa las APIs fijadas de Crapper para calcular CRAP, de Dryer
+para comparar las estructuras que extrae, incluidas las cortas, y de Mutator
+para descubrir y aplicar mutantes. Conserva los umbrales del controlador y
+registra las versiones de las dependencias, las huellas del parser, las fuentes
+y el adaptador. El preflight verifica esa instalación y señala si el ejecutable
+de pruebas ya está presente. El setup aprobado puede aportarlo antes del check.
+
+Construye la variante de aceptación a partir de la imagen bootstrap local.
+Conserva el ID de la imagen base para reproducir la prueba.
+
+```bash
+docker image inspect masf-runner:issue46-bootstrap --format '{{.Id}}'
+docker build --pull=false --network=none -t masf-ub-mode:local tools/ub-mode
+```
+
+También se puede preparar una instalación nueva en el runner Linux x86_64 con
+Python 3.11 y soporte de `venv`. Usa una ruta nueva de instalación, los tres
+clones locales con los objetos Git fijados, un directorio de wheels para esa
+plataforma y el caché local del parser. `toolchain.json` fija las dependencias de
+ejecución y `prepare.py` fija las de construcción. El script usa `git archive`,
+instala con `--no-index` y valida el parser y las fuentes instaladas.
+
+```bash
+python3 tools/ub-mode/prepare.py /opt/masf-tools \
+  --git-sources /ruta/upstream --wheelhouse /ruta/wheels \
+  --parser-cache /ruta/parser-cache
+```
+
+El comando de pruebas debe ser repetible y tener acceso al código mediante
+rutas relativas a su directorio de trabajo. Emplea un Python que admita la inicialización de
+`sitecustomize`. Conserva la convención de código 0 para una prueba aprobada y
+1 para una prueba que falla. La instrumentación exige cobertura de la copia y,
+para contabilizar un mutante como eliminado, que las pruebas alcancen su sitio.
+Los archivos analizados se contrastan con los blobs del candidato. Cada mutante
+se ejecuta en una copia nueva tras un baseline aprobado. Un archivo seleccionado
+sin métricas o sin sitios en las líneas afectadas exige diagnóstico o una
+exclusión justificada del operador.
+
+Para actualizar la skill, verifica los objetos locales y regenera su manifiesto
+con `scripts/prepare-ub-mode.py`. Al modificar la adaptación, actualiza su versión
+y SHA-256. Para actualizar las herramientas, cambia las revisiones de
+`masf/ub_mode.py` y `tools/ub-mode/toolchain.json`, verifica las nuevas fuentes y
+actualiza sus huellas y el cierre de dependencias. Reconstruye las imágenes con
+una etiqueta nueva y repite la aceptación en runner y Compose antes de cambiar
+el registro.
+
+Con la imagen de pruebas ya presente en el Engine local, ejecuta el fixture
+Python de aceptación en ambos entornos de checks.
+
+```bash
+MASF_TEST_NETWORK_CONFIG=/ruta/privada/network-test.toml \
+  MASF_TEST_ENGINE=1 MASF_UB_MODE_TEST_IMAGE=masf-ub-mode:local \
+  python3 -m unittest tests.test_ub_engine -v
+```
+
+El fixture verifica que las pruebas del proyecto pasan y exige un candidato
+aprobado y casos que bloqueen por complejidad, semejanza con un archivo
+preexistente y mutantes supervivientes. Comprueba los límites exactos de 10 y
+0,8 con resultados reales. También se puede ejecutar el fixture fuera de Docker
+con `MASF_UB_MODE_TEST_ADAPTER=/opt/masf-tools/ub-mode-check python3 -m unittest tests.test_ub_engine.UbModeLocal -v`.
+El resultado local cubre el adaptador y las herramientas. Registra por separado
+la imagen y los resultados efectivamente observados en el Engine.

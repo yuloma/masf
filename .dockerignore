@@ -1,4 +1,10 @@
 **
 !masf/
 !masf/*.py
+!masf/dashboard/
+!masf/dashboard/*
+!masf/ub_mode/
+!masf/ub_mode/*.md
+!masf/ub_mode/LICENSE
+!masf/ub_mode/manifest.json
 !pyproject.toml

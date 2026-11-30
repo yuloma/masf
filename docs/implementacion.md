@@ -276,6 +276,12 @@ segundos, 64 procesos, 50 rutas cambiadas, 2000 rutas de comparación y 500 siti
 de mutación. El plazo de etapa puede acortar el de los controles. El perfil
 puede justificar exclusiones por patrón relativo y mutantes equivalentes
 supervivientes por clave `ruta:sitio`. Cada entrada requiere un motivo verificable.
+Los hunks que solo eliminan líneas se anclan a la línea superviviente anterior
+o a la línea 1 cuando la eliminación está al principio. La aceptación comprueba
+eliminaciones al principio, en medio y al final del archivo, y ejecuta un caso
+de eliminación de código con las herramientas reales en runner y Compose.
+El transporte simulado verifica que Claude Code recibe `--add-dir /workspace`
+desde `/tmp`, conserva `acceptEdits` en build y `plan` en los roles de lectura.
 
 El controlador envía una petición JSON v1 por stdin y espera un objeto JSON por
 stdout. En `preflight` el adaptador comprueba ejecutables y revisiones y devuelve

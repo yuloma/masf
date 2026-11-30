@@ -49,6 +49,10 @@ class BundleTests(unittest.TestCase):
                         self.assertIn("HOME=/home/agent", argv)
                         self.assertEqual(argv[argv.index("-w") + 1], "/tmp")
                         self.assertIn(f"{workspace}:/workspace:" + ("rw" if role == "build" else "ro"), argv)
+                        if name == "claude":
+                            self.assertEqual(argv[argv.index("--add-dir") + 1], "/workspace")
+                            self.assertEqual(argv[argv.index("--permission-mode") + 1],
+                                             "acceptEdits" if role == "build" else "plan")
                         prompt = opts["stdin"]
                         if name == "cursor":
                             mount = next(arg for arg in argv if "dst=/run/masf-task" in arg)
@@ -292,6 +296,36 @@ class ControlTests(unittest.TestCase):
         })
         self.assertEqual(selection["ignored"]["deleted.py"]["status"], "removed")
         self.assertIn({"status": "R100", "path": "renamed.py", "previous_path": "old.py"}, selection["changes"])
+
+    def test_deletion_only_hunks_keep_a_surviving_line_in_scope(self):
+        repo = self.root / "repo"
+        command(["git", "init", "--quiet", str(repo)])
+
+        def git(*args):
+            return command(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                            *args], cwd=repo)
+
+        source = ("# Leading comment\ndef is_positive(value):\n    adjusted = value + 1\n"
+                  "    if value == 12:\n        return True\n    return adjusted > 0\n# Trailing comment\n")
+        (repo / "app.py").write_text(source)
+        git("add", ".")
+        git("commit", "-m", "Base")
+        base = git("rev-parse", "HEAD")
+        cases = (
+            ("beginning", "# Leading comment\n", [[1, 1]]),
+            ("middle", "    if value == 12:\n        return True\n", [[3, 3]]),
+            ("end", "# Trailing comment\n", [[6, 6]]),
+        )
+        for name, removed, expected in cases:
+            with self.subTest(deletion=name):
+                (repo / "app.py").write_text(source.replace(removed, ""))
+                git("add", ".")
+                git("commit", "-m", name)
+                candidate = git("rev-parse", "HEAD")
+                selection = ub_checks.scope(git, base, base, candidate, {})
+                self.assertEqual(selection["ranges"], {"app.py": expected})
+                for first, last in expected:
+                    self.assertTrue(ub_checks.overlaps(selection["ranges"]["app.py"], first, last))
 
     def test_rename_into_scope_and_unknown_extensionless_file(self):
         repo = self.root / "repo"

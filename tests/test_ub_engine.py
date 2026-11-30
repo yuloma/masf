@@ -14,6 +14,17 @@ from masf.system import command, docker_env
 
 POSITIVE = "def is_positive(value):\n    return value > 0\n"
 UNCOVERED = "def is_positive(value):\n    if value == 12:\n        return True\n    return value > 0\n"
+DELETION_BASE = ("def is_positive(value):\n    adjusted = value + 1\n"
+                 "    if value == 12:\n        return True\n    return adjusted > 0\n")
+DELETION_CANDIDATE = DELETION_BASE.replace("    if value == 12:\n        return True\n", "")
+DELETION_TESTS = """import unittest
+import app
+
+class Behavior(unittest.TestCase):
+    def test_values(self):
+        for value in (-2, -1, 0, 1):
+            self.assertIs(app.is_positive(value), value >= 0)
+"""
 
 DUPLICATE = """def calculate(value):
     total = value + 2
@@ -70,7 +81,7 @@ class QualityFixture:
         "uncovered": (UNCOVERED, TESTS + BOUNDARIES),
     }
 
-    def export(self, work, source, tests, policy):
+    def export(self, work, source, tests, policy, *, base_source=None):
         work.mkdir()
         repository = work / "git"
         command(["git", "init", "--quiet", str(repository)])
@@ -80,6 +91,8 @@ class QualityFixture:
                             *args], cwd=repository)
 
         (repository / "existing.py").write_text(DUPLICATE, encoding="utf-8")
+        if base_source is not None:
+            (repository / "app.py").write_text(base_source, encoding="utf-8")
         git("add", ".")
         git("commit", "-m", "Base")
         base = git("rev-parse", "HEAD")
@@ -139,9 +152,11 @@ class UbModeEngine(QualityFixture, unittest.TestCase):
                            env=docker_env())
         print(f"ub-mode check image {TOOL_IMAGE} {image_id}", flush=True)
 
-    def run_fixture(self, work, source, tests, *, compose, name):
+    def run_fixture(self, work, source, tests, *, compose, name, base_source=None):
         policy = self.policy("/opt/masf-tools/ub-mode-check")
-        workspace, candidate, selection = self.export(work, source, tests, policy)
+        workspace, candidate, selection = self.export(work, source, tests, policy, base_source=base_source)
+        if base_source is not None:
+            self.assertEqual(selection["ranges"], {"app.py": [[2, 2]]})
         repo = {"runner_image": TOOL_IMAGE, "setup": [], "checks": [policy["test_command"]], "ub_mode": policy}
         if compose:
             profile = {
@@ -174,6 +189,14 @@ class UbModeEngine(QualityFixture, unittest.TestCase):
                     with self.subTest(compose=compose, scenario=name):
                         work = Path(directory) / f"{'compose' if compose else 'runner'}-{name}"
                         self.run_fixture(work, source, tests, compose=compose, name=name)
+
+    def test_deletion_only_checks_on_runner_and_compose(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("MASF_JOBS_DIR")) as directory:
+            for compose in (False, True):
+                with self.subTest(compose=compose):
+                    self.run_fixture(Path(directory) / str(compose), DELETION_CANDIDATE,
+                                     DELETION_TESTS, compose=compose, name="passed",
+                                     base_source=DELETION_BASE)
 
 
 @unittest.skipUnless(os.getenv("MASF_UB_MODE_TEST_ADAPTER"), "requires a locally prepared ub-mode adapter")

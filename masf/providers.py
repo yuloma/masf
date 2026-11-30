@@ -267,6 +267,8 @@ def invoke(role, job, cfg, workspace, inputs, owner, *, guard=None, on_activity=
             "json",
             "--permission-mode",
             "acceptEdits" if role == "build" else "plan",
+            "--add-dir",
+            "/workspace",
         ]
         if role == "merge_review":
             args.append("--no-session-persistence")

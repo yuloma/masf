@@ -210,6 +210,9 @@ instalación del entorno virtual. El controlador los lee y los entrega por stdin
 a Codex y Claude Code. Para Cursor escribe el encargo completo en un archivo de
 solo lectura del directorio del trabajo, visible al daemon mediante la misma
 ruta absoluta de `MASF_JOBS_DIR`. El checkout de plan y review es de solo lectura.
+Las CLIs que reciben ub-mode arrancan desde `/tmp`. Claude Code recibe además
+`--add-dir /workspace`: build conserva `acceptEdits` y plan y review conservan
+`plan`, con los permisos de montaje correspondientes a cada rol.
 
 Prepara el adaptador de controles en una imagen aprobada antes de admitir trabajos.
 Con un runner individual se ejecuta con red `none`. En Compose usa una imagen

@@ -509,3 +509,35 @@ entorno bootstrap instalado, las fuentes exportadas y el caché del parser.
 El smoke de la recuperación anterior corresponde a la versión previa al
 adaptador. La aceptación del adaptador en runner y Compose y las ejecuciones
 reales de Codex, Cursor y Claude Code quedan pendientes en el host del piloto.
+
+### Correcciones de la revisión del PR #49 (30-11-2026)
+
+El adaptador de Claude Code añade `--add-dir /workspace` al arrancar desde
+`/tmp`, conservando los modos `acceptEdits` y `plan` y los montajes por rol.
+Las pruebas de transporte simuladas comprueban ese directorio para build,
+plan y review. Las ejecuciones reales de proveedores siguen pendientes.
+
+Los hunks de eliminación conservan un rango válido sobre la línea anterior
+superviviente, o sobre la línea 1 si la eliminación está al principio. Las
+regresiones con Git temporal cubren eliminaciones al principio, en medio y al
+final del archivo. Ambas regresiones reprodujeron los fallos antes del arreglo.
+
+En el host de revisión, con Docker Engine local, se observaron estos resultados:
+
+- `python3 -m unittest discover -v`: 230 pruebas, 210 aprobadas y 20 omitidas
+  por sus requisitos de entorno.
+- Con `MASF_TEST_ENGINE=1`, `MASF_UB_MODE_TEST_IMAGE=masf-ub-mode:review49` y el
+  pool de redes de prueba configurado mediante `MASF_TEST_NETWORK_CONFIG`,
+  `python3 -m unittest tests.test_ub_engine.UbModeEngine.test_deletion_only_checks_on_runner_and_compose -v`
+  pasó en runner individual y Compose. El caso elimina una rama de código,
+  exporta el candidato sin `.git`, verifica el rango `[2, 2]` y completa los
+  controles reales sin excepciones de política.
+- La imagen local de controles, construida sin red desde el bootstrap,
+  tiene ID `sha256:95ac3d1ae2019f971e96f4764add499e4b81dd7e958e3a2aca096bfe3294fca3`.
+- `bash examples/docker/smoke-profile.sh` pasó con el mismo pool: el candidato
+  empezó vacío y la base conservó su fila de control.
+- `git diff --check` pasó sobre las correcciones.
+
+Los logs locales de esta verificación se guardaron en
+`/tmp/masf-pr49-fixes-tests.log`, `/tmp/masf-pr49-fixes-engine.log` y
+`/tmp/masf-pr49-fixes-smoke.log`.

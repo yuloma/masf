@@ -30,9 +30,9 @@ def line_ranges(git, base, candidate, change):
                 f"{base}:{original}", f"{candidate}:{path}")
     ranges = []
     for start, count in HUNK.findall(patch):
-        start, count = int(start), int(count or 1)
-        # Adjacent surviving lines can be affected by a deletion.
-        ranges.append([max(1, start), max(1, start + count - 1)])
+        start, count = max(1, int(start)), max(1, int(count or 1))
+        # Anchor deletions to the preceding surviving line, or line 1 at the start.
+        ranges.append([start, start + count - 1])
     if not ranges and patch and not change["status"].startswith("T"):
         raise ValueError(f"No se pudo determinar el ámbito textual de {path}")
     return ranges

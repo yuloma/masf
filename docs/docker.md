@@ -31,6 +31,31 @@ control=(docker compose --env-file /dev/null -p masf-control -f examples/docker/
 "${control[@]}" config --quiet
 ```
 
+### Preparar rangos de red
+
+El Engine puede quedarse sin subredes automáticas aunque tenga redes sin endpoints. Si ocurre, configura un pool en el TOML privado y, para una instalación contenedorizada, una subred aparte para el proyecto del controlador. El operador elige ambos rangos para el Engine, el host, su LAN y sus VPN. Estos CIDR ilustran el formato.
+
+```toml
+[docker.network_pool]
+cidr = "10.250.0.0/16"
+prefix_length = 24
+```
+
+Ese ejemplo divide el CIDR IPv4 canónico en hasta 256 bloques /24 antes de exclusiones. El prefijo de cada bloque debe ser un entero entre el prefijo del CIDR y 30. Dimensiona cada bloque para los endpoints simultáneos de una red y el número de bloques para todas las redes de los checks concurrentes. Sin esta tabla, los perfiles conservan su IPAM aprobado y Docker asigna las redes que no lo declaran.
+
+Ejecuta la comprobación antes de crear el controlador o de habilitar por primera vez el pool, con Python 3.11 y las dependencias del paquete disponibles en el host. En una instalación nativa puedes omitir `MASF_CONTROL_SUBNET` y el override. Para un proyecto con otro nombre, pasa el mismo valor a `-p` y al argumento `--project`.
+
+```bash
+export MASF_CONTROL_SUBNET=10.249.0.0/24  # Sustituye por la subred aprobada
+python3 -m masf.cli --config "$MASF_CONFIG_DIR/pilot.toml" network-preflight
+control+=(-f examples/docker/controller-network.yaml)
+"${control[@]}" config --quiet
+```
+
+El preflight consulta el Engine seleccionado mediante `DOCKER_HOST` y usa `ip -j -4 route show table all` desde el host. Detecta solapamientos entre los dos rangos, las redes existentes y las rutas IPv4 específicas. Si el controlador ya tiene una red, usa su CIDR vigente al habilitar el override. El preflight comprueba el CIDR y las etiquetas antes del arranque. Desde un contenedor, el inventario de rutas describe su espacio de red. Ejecuta el preflight en el host o sustituye la lectura de rutas con el inventario explícito del operador, repitiendo `--host-network CIDR` para cada rango relevante del host, la LAN y las VPN. Repite la comprobación si cambian esas rutas. El asignador verifica en cada reserva las redes presentes en el Engine.
+
+Otra opción administrativa consiste en ampliar `default-address-pools` en la configuración de `dockerd`. Por ejemplo, una entrada con `base` igual a un CIDR libre y `size` igual a 24 ofrece bloques /24 a las redes automáticas del Engine. El administrador debe dimensionar los pools, comprobar solapamientos y planificar la aplicación de ese cambio al servicio compartido. MASF conserva la configuración y las redes del daemon. [Configuración de dockerd](https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file).
+
 El controlador monta la configuración en `/etc/masf` para lectura y el directorio completo de estado en `/var/lib/masf` para que SQLite, sus ficheros auxiliares y la evidencia sobrevivan a la recreación del contenedor. `MASF_JOBS_DIR` se monta en **la misma ruta absoluta dentro y fuera del controlador**. Docker resuelve un bind mount en la máquina del daemon. Así el servicio `app` recibe el checkout de esa tarea incluso cuando el comando Compose parte del controlador. El operador concede a los UID del agente y de los servicios acceso solo a los archivos que precisan dentro de cada checkout. [Bind mounts de Docker](https://docs.docker.com/engine/storage/bind-mounts/).
 
 Una vez construida la imagen del incremento, se podrán ejecutar los comandos siguientes en la misma sesión. Para consultar GitHub, el controlador recibe `GH_TOKEN` desde el entorno del operador. `doctor --offline` se podrá ejecutar sin token ni socket en el controlador. La [extensión de acceso al motor](../examples/docker/engine.yaml) se añade a partir de I2.
@@ -65,17 +90,17 @@ Antes de crear recursos, el controlador aplicará las siguientes comprobaciones 
 
 ### Ciclo de una verificación
 
-1. Preparar una copia limpia del SHA y reservar en SQLite un nombre Compose único entre instalaciones, trabajos, intentos y verificaciones, por ejemplo `masf-<instalacion>-<trabajo>-<verificacion>`. Guardar nombre, SHA, perfil efectivo y ruta antes de crear recursos. Base y candidato usan copias, proyectos y volúmenes independientes incluso en el mismo job.
+1. Preparar una copia limpia del SHA y un nombre Compose único. Guardar nombre, SHA, perfil efectivo y ruta antes de crear recursos. Con un pool configurado, el controlador inventaría el Engine y persiste una reserva atómica en `network-pool/` dentro del estado privado. Reserva un bloque por cada red efectiva, incluida `default` cuando es implícita. Congela un override con el IPAM generado y las etiquetas de propiedad fuera del checkout y guarda sus huellas junto a las de los perfiles aprobados. Conserva las propiedades de las redes, como `internal`. Con pool, cada IPAM aprobado debe declarar un único bloque IPv4 del tamaño configurado, dentro del pool y libre. Los perfiles con otras combinaciones reciben un diagnóstico antes de arrancar. Base y candidato usan copias, proyectos y volúmenes independientes incluso en el mismo trabajo.
 2. Levantar el perfil con `docker compose … up -d --build --wait --wait-timeout N`. Los servicios de los que depende una prueba de disponibilidad declaran `healthcheck`. Aplicar también el plazo de etapa a la construcción, los comandos y las operaciones del cliente. Ejecutar cada lista de argumentos en orden con `docker compose … exec -T SERVICIO <argv>`, desde el `working_dir` del servicio. Conservar código de salida, comando, SHA y logs filtrados. Una dependencia que no arranca se registra como fallo de infraestructura. Un check fallido del candidato sigue las rondas previstas. [Inicio y espera](https://docs.docker.com/reference/cli/docker/compose/up/) · [Ejecución sin TTY](https://docs.docker.com/reference/cli/docker/compose/exec/).
-3. En éxito, fallo, cancelación o recuperación tras caída, detener únicamente ese proyecto con `docker compose … down --volumes --remove-orphans`. Si el perfil construye una imagen, añadir `--rmi local` para retirar la imagen con nombre generado por Compose. Las imágenes del perfil con nombre explícito se conservan. Usar la configuración congelada y las etiquetas de proyecto para verificar la propiedad de los recursos. Si la limpieza falla, conservar el identificador y el error para reintentar. [Nombres de proyecto](https://docs.docker.com/compose/how-tos/project-name/) · [Retirada de recursos](https://docs.docker.com/reference/cli/docker/compose/down/).
+3. En éxito, fallo, cancelación o recuperación tras caída, detener únicamente ese proyecto con `docker compose … down --volumes --remove-orphans`. Si el perfil construye una imagen, añadir `--rmi local` para retirar la imagen con nombre generado por Compose. Las imágenes del perfil con nombre explícito se conservan. Con pool, verificar el Engine, el manifiesto congelado, la vigencia del trabajo y las etiquetas de propiedad antes de retirar recursos. El registro de estado conserva la reserva hasta que una consulta al Engine confirma la retirada de las redes. Si falla `down` o esa consulta, quedan la reserva, los perfiles y los dos errores cuando también falló la comprobación. Tras reiniciar, el controlador reintenta las limpiezas de su trabajo y reconcilia las reservas inactivas antes de asignar otros bloques. Los registros de limpieza anteriores conservan su formato. [Nombres de proyecto](https://docs.docker.com/compose/how-tos/project-name/) · [Retirada de recursos](https://docs.docker.com/reference/cli/docker/compose/down/).
 
 ## Probar el perfil sin instalar MASF
 
 Desde la raíz del repositorio, consulta la ayuda con `bash examples/docker/smoke-profile.sh --help` (o `-h`). La ayuda se muestra sin acceso a Docker.
 
-Desde un host Linux con Docker y Compose, `bash examples/docker/smoke-profile.sh` prueba el [perfil de PostgreSQL](../examples/profiles/postgres.yaml) sin credenciales de GitHub ni de IA. Usa la imagen `postgres:17-alpine` y la descarga si falta. Ejecuta `psql` desde `app` contra `db`, crea una tabla en dos proyectos simultáneos y escribe una fila en la base. Comprueba que el candidato empieza vacío y que la base conserva su fila. Al salir retira los dos proyectos y sus volúmenes. Las credenciales de ejemplo solo abren la base efímera de este perfil, que usa una red interna sin puertos publicados.
+Desde un host Linux con Docker y Compose, `bash examples/docker/smoke-profile.sh` prueba el [perfil de PostgreSQL](../examples/profiles/postgres.yaml) sin credenciales de GitHub ni de IA. Requiere Python 3.11 con PyYAML y la imagen local `postgres:17-alpine`. Ejecuta `psql` desde `app` contra `db`, crea una tabla en dos proyectos simultáneos y escribe una fila en la base. Comprueba que el candidato empieza vacío y que la base conserva su fila. Al salir retira los dos proyectos y sus volúmenes. Las credenciales de ejemplo solo abren la base efímera de este perfil, que usa una red interna sin puertos publicados.
 
-El [workflow del piloto](../.github/workflows/docker-pilot.yml) valida con `docker compose config` el manifiesto central solo y con la extensión de acceso al motor. Después ejecuta el mismo script en un runner Linux de GitHub al cambiar los manifiestos o la prueba.
+El [workflow del piloto](../.github/workflows/docker-pilot.yml) valida con `docker compose config` el manifiesto central solo, con la extensión de acceso al motor y con el override de subred del controlador. Después ejecuta el mismo script en un runner Linux de GitHub al cambiar los manifiestos o la prueba.
 
 ## Autenticación y diagnóstico
 
@@ -89,13 +114,21 @@ El servicio arranca con la credencial de GitHub del controlador. Para cada prove
 
 `doctor` comprueba la lectura en GitHub, Docker, Compose y la versión de cada ejecutable asignado. La disponibilidad efectiva de cada cuenta para generar una respuesta se registra al ejecutar el rol. Si los tokens caducan, renueva la sesión en el host.
 
-Cuando Docker agota su reserva automática de redes, puedes asignar dos subredes libres a la prueba de PostgreSQL. Este ejemplo requiere que las dos subredes estén libres en el host y en el Engine.
+
+`doctor --offline` valida el CIDR y el tamaño sin acceder al Engine. `doctor` muestra bloques disponibles, bloques reservados y proyectos pendientes de limpieza. También indica el último fallo de red conservado en la evidencia, cuando existe. El informe `checks.json` guarda esa capacidad al asignar, las subredes seleccionadas y la acción para cada fallo de red. El agotamiento automático del daemon indica que conviene configurar un pool o consultar al administrador. El agotamiento del pool MASF requiere revisar su capacidad o las limpiezas pendientes. Si liberar trabajos vigentes puede aportar capacidad, el asignador vuelve a consultar hasta dos veces con espera breve y luego usa el presupuesto de recuperación técnica del trabajo. Si otro cliente ocupa un bloque durante el arranque, MASF puede probar un proyecto nuevo hasta dos veces con bloques disponibles. Un solapamiento persistente o un permiso denegado requiere corregir la causa y reanudar el trabajo. Estos fallos quedan en la etapa de checks.
+
+Las pruebas optativas y el smoke usan el mismo contrato. Apunta `MASF_TEST_NETWORK_CONFIG` a un TOML privado con `[docker.network_pool]`. Las invocaciones del smoke comparten, por defecto, el registro `masf-test/network-pool` bajo el directorio de estado XDG. Puedes elegir otro directorio de estado para pruebas con `MASF_TEST_NETWORK_STATE_DIR`. Usa imágenes preparadas de antemano y un rango con capacidad para las pruebas simultáneas.
 
 ```bash
-MASF_SMOKE_BASE_SUBNET=10.253.248.0/28 MASF_SMOKE_CANDIDATE_SUBNET=10.253.248.16/28 bash examples/docker/smoke-profile.sh
+export MASF_TEST_NETWORK_CONFIG=/ruta/privada/network-test.toml
+export DOCKER_HOST="unix://${MASF_DOCKER_SOCKET:-/var/run/docker.sock}"
+bash examples/docker/smoke-profile.sh
+MASF_TEST_ENGINE=1 python3 -m unittest -v tests.test_engine tests.test_process_recovery.ComposeProcessRecovery
 ```
 
-Para verificar el motor desde Linux, instala el paquete en un entorno virtual con `python -m pip install .`, ejecuta `python -m unittest discover -v` y activa las pruebas de Docker con `MASF_TEST_ENGINE=1 python -m unittest tests.test_engine -v`. Estas últimas aceptan las mismas dos variables de subred. La alternativa nativa incluye un [servicio de usuario de systemd](../examples/systemd/masf.service). Instala el entorno virtual en la ruta de su `ExecStart`, configura las variables de autenticación en `~/.config/masf/service.env` con permisos 0600, copia la unidad a `~/.config/systemd/user/` y ejecuta `systemctl --user enable --now masf`. Para mantenerlo tras el cierre de sesión, habilita la persistencia del gestor de usuario con `loginctl enable-linger "$USER"`.
+Sustituye `MASF_SMOKE_BASE_SUBNET` y `MASF_SMOKE_CANDIDATE_SUBNET` por el TOML. Las herramientas de aceptación detectan esas variables legadas y muestran el cambio requerido. Si omites la configuración de prueba, se usa el comportamiento previo de Docker. Para la prueba de agotamiento real usa un Engine de ensayo que ya tenga sus pools agotados o esté preparado para esa prueba, con imágenes locales y un pool MASF válido.
+
+La alternativa nativa incluye un [servicio de usuario de systemd](../examples/systemd/masf.service). Instala el entorno virtual en la ruta de su `ExecStart`, configura las variables de autenticación en `~/.config/masf/service.env` con permisos 0600, copia la unidad a `~/.config/systemd/user/` y ejecuta `systemctl --user enable --now masf`. Para mantenerlo tras el cierre de sesión, habilita la persistencia del gestor de usuario con `loginctl enable-linger "$USER"`.
 
 ## Operación continua y reanudación
 

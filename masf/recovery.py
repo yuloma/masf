@@ -47,8 +47,11 @@ def wait(cfg, history, stage, minimum_delay=0):
 
 def retryable(exc):
     """Classify known failures without treating every external error as transient."""
+    from .network_pool import NetworkFailure
     from .system import CommandTimeout, ProcessError
 
+    if isinstance(exc, NetworkFailure):
+        return exc.temporary
     text = clean(str(exc))
     if any(marker in text.lower() for marker in OPERATOR_MARKERS):
         return False

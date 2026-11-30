@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import getpass
 from datetime import datetime, timezone
 import fcntl
@@ -13,7 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import ci, integration, recovery
+from . import ci, integration, network_pool, recovery
 from .actions import ActionError, Decisions, process_pending, recorded_question
 from .config import ConfigError, load, xdg
 from .evidence import UNKNOWN_PROVENANCE, historical_role, provenance
@@ -46,6 +47,9 @@ RUNNABLE = ("queued", "planning", "building", "checking", "reviewing", "publishi
 def doctor(cfg, offline):
     for name, provider in cfg["providers"].items():
         print(name, "habilitado" if provider["enabled"] else "deshabilitado")
+    policy = cfg.get("docker", {}).get("network_pool")
+    print("Pool Compose", json.dumps(policy, ensure_ascii=False) if policy else
+          "automático del Engine. Configura docker.network_pool si se agota")
     if offline:
         return
     print(
@@ -55,6 +59,24 @@ def doctor(cfg, offline):
         ),
     )
     print(command(["docker", "compose", "version"], env=docker_env()))
+    state = xdg("STATE", ".local/state")
+
+    def active(record):
+        if not record["job"] or not record["attempt"] or not (state / "queue.sqlite3").is_file():
+            return False
+        with closing(sqlite3.connect(f"{(state / 'queue.sqlite3').as_uri()}?mode=ro", uri=True)) as db:
+            return lease_active(db, record["job"] | {"attempt": record["attempt"]})
+
+    reservations = network_pool.Reservations(state, docker_env(), active=active)
+    records = list(reservations.records())
+    if policy:
+        print(json.dumps(reservations.status(policy, network_pool.inventory(docker_env()), records),
+                         ensure_ascii=False))
+    elif records:
+        print("Reservas de la configuración anterior pendientes de revisión:", len(records))
+    latest_failure = latest_network_failure(state)
+    if latest_failure:
+        print("Último fallo de red registrado", json.dumps(latest_failure, ensure_ascii=False))
     for repo in cfg["repositories"]:
         if repo["enabled"]:
             api(f"repos/{repo['slug']}/issues?per_page=1")
@@ -92,6 +114,24 @@ def doctor(cfg, offline):
                         env=docker_env(),
                     )
                 )
+
+
+def latest_network_failure(state):
+    latest = None
+    modified = 0
+    for path in (state / "evidence").glob("*/*/checks.json"):
+        try:
+            changed = path.stat().st_mtime_ns
+            if changed <= modified:
+                continue
+            record = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            continue
+        if record.get("network_failure"):
+            modified = changed
+            latest = {key: record[key] for key in ("network_failure", "action", "sha") if key in record}
+            latest["evidence"] = str(path)
+    return latest
 
 
 TERMINAL = {"closed", "merged", "cancelled"}
@@ -546,7 +586,14 @@ def main():
     parser = argparse.ArgumentParser(prog="masf")
     parser.add_argument("--config", type=Path)
     subs = parser.add_subparsers(dest="cmd", required=True)
-    subs.add_parser("doctor").add_argument("--offline", action="store_true")
+    subs.add_parser("doctor", help="Comprueba el acceso y la capacidad de redes Compose").add_argument(
+        "--offline", action="store_true", help="Valida la configuración privada sin consultar el Engine",
+    )
+    preflight = subs.add_parser("network-preflight", help="Contrasta los rangos con las redes y rutas del host")
+    preflight.add_argument("--controller-subnet", default=os.environ.get("MASF_CONTROL_SUBNET"),
+                           help="Subred explícita del controlador, fuera del pool de checks")
+    preflight.add_argument("--project", default="masf-control", help="Nombre Compose del controlador")
+    preflight.add_argument("--host-network", action="append", help="CIDR del host, LAN o VPN. Repite para declarar el inventario")
     subs.add_parser("scan").add_argument("--dry-run", action="store_true")
     subs.add_parser("run").add_argument("--once", action="store_true", required=True)
     resume_parser = subs.add_parser("resume")
@@ -608,7 +655,20 @@ def main():
             return 0
         cfg = load(config)
         if args.cmd == "doctor":
-            doctor(cfg, args.offline)
+            try:
+                doctor(cfg, args.offline)
+            except RuntimeError as exc:
+                failure = None if isinstance(exc, network_pool.NetworkFailure) else network_pool.docker_failure(exc)
+                if failure:
+                    raise failure from exc
+                raise
+            return 0
+        if args.cmd == "network-preflight":
+            ranges = network_pool.host_preflight(
+                cfg.get("docker", {}).get("network_pool"), docker_env(),
+                controller=args.controller_subnet, project=args.project, host_networks=args.host_network,
+            )
+            print(json.dumps(ranges, ensure_ascii=False))
             return 0
         if args.cmd == "scan" and args.dry_run:
             return bool(scan(cfg))

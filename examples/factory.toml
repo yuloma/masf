@@ -14,6 +14,12 @@ step_timeout_seconds = 900
 max_recovery_attempts = 2
 recovery_backoff_seconds = 30
 
+# Opcional. Elige un rango IPv4 libre en el host, la LAN, la VPN y el Engine.
+# El ejemplo tiene 256 bloques /24 antes de exclusiones.
+# [docker.network_pool]
+# cidr = "10.250.0.0/16"
+# prefix_length = 24
+
 [runner]
 # Imagen que se construirá localmente durante la instalación del piloto.
 image = "masf-runner:pilot"

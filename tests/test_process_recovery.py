@@ -10,12 +10,14 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from masf.checks import remove_profiles
+from masf.network_pool import Reservations
+from masf.network_smoke import live_profile, test_policy
 from masf.system import command, docker_env
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -460,15 +462,22 @@ class ComposeProcessRecovery(RecoveryHarness):
     def setUp(self):
         super().setUp()
         self.docker("image", "inspect", IMAGE)
-        self.control = "masf-recovery-control-" + uuid.uuid4().hex
+        policy = test_policy()
+        if policy:
+            with self.config.open("a") as stream:
+                stream.write(
+                    f'\n[docker.network_pool]\ncidr = "{policy["cidr"]}"\n'
+                    f'prefix_length = {policy["prefix_length"]}\n'
+                )
         self.control_file = self.root / "control.yaml"
         self.profile = self.root / "profile.yaml"
         self.profile.write_text(self.manifest("original", checkout=True))
         self.control_file.write_text(self.manifest("original", checkout=False))
-        self.addCleanup(self.control_command, "down", "--volumes", "--remove-orphans")
+        self.control, self.control_exec = self.enterContext(
+            live_profile(self.control_file, self.source, policy=policy)
+        )
         self.addCleanup(self.cleanup_checks)
-        self.control_command("up", "-d", "--wait", "--wait-timeout", "20")
-        self.control_command("exec", "-T", "app", "sh", "-c", "echo control-data >/data/probe")
+        self.control_exec("sh", "-c", "echo control-data >/data/probe")
         self.control_resources = self.resources(self.control)
         self.assert_project(self.control_resources, self.control + "_original")
 
@@ -486,9 +495,6 @@ class ComposeProcessRecovery(RecoveryHarness):
                 {"type": "bind", "source": "${MASF_WORKSPACE}", "target": "/workspace"}
             )
         network = {"internal": True}
-        subnet = os.getenv("MASF_SMOKE_CANDIDATE_SUBNET" if checkout else "MASF_SMOKE_BASE_SUBNET")
-        if subnet:
-            network["ipam"] = {"config": [{"subnet": subnet}]}
         return json.dumps({
             "services": {"app": app},
             "volumes": {volume: {}},
@@ -498,13 +504,10 @@ class ComposeProcessRecovery(RecoveryHarness):
     def docker(self, *args, env=None):
         return command(["docker", *args], env=env or docker_env(), timeout=25)
 
-    def control_command(self, *args):
-        return self.docker(
-            "compose", "--env-file", os.devnull, "-p", self.control,
-            "-f", str(self.control_file), *args,
-        )
-
     def cleanup_checks(self):
+        if test_policy():
+            Reservations(self.database.parent, docker_env()).reconcile(remove_profiles, strict=True)
+            return
         errors = []
         for journal in self.evidence.glob("*/cleanup.json"):
             argv, workspace = json.loads(journal.read_text())
@@ -532,7 +535,7 @@ class ComposeProcessRecovery(RecoveryHarness):
     def assert_control(self):
         self.assertEqual(self.resources(self.control), self.control_resources)
         self.assertEqual(
-            self.control_command("exec", "-T", "app", "cat", "/data/probe"),
+            self.control_exec("cat", "/data/probe"),
             "control-data",
         )
 

@@ -8,6 +8,9 @@ name: Docker Compose pilot
       - "examples/profiles/**"
       - "Makefile"
       - "scripts/**"
+      - "masf/checks.py"
+      - "masf/network_pool.py"
+      - "masf/network_smoke.py"
   workflow_dispatch: {}
 
 permissions:
@@ -33,5 +36,21 @@ jobs:
           control=(docker compose --env-file /dev/null -p masf-control -f examples/docker/compose.yaml)
           "${control[@]}" config --quiet
           "${control[@]}" -f examples/docker/engine.yaml config --quiet
+          MASF_CONTROL_SUBNET=10.249.0.0/24 "${control[@]}" -f examples/docker/engine.yaml \
+            -f examples/docker/controller-network.yaml config --quiet
       - name: Check isolated PostgreSQL projects
-        run: make smoke
+        shell: bash
+        run: |
+          printf '[docker.network_pool]\ncidr = "10.250.0.0/16"\nprefix_length = 24\n' > "$RUNNER_TEMP/masf-network.toml"
+          export MASF_TEST_NETWORK_CONFIG="$RUNNER_TEMP/masf-network.toml"
+          export MASF_TEST_NETWORK_STATE_DIR="$RUNNER_TEMP/masf-network-state"
+          python3 -m venv "$RUNNER_TEMP/masf-venv"
+          "$RUNNER_TEMP/masf-venv/bin/pip" install .
+          export PATH="$RUNNER_TEMP/masf-venv/bin:$PATH"
+          docker pull postgres:17-alpine
+          make smoke & first=$!
+          make smoke & second=$!
+          result=0
+          wait "$first" || result=1
+          wait "$second" || result=1
+          exit "$result"

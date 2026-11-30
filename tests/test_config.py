@@ -63,6 +63,17 @@ class OfflineDoctor(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_network_pool_validates_fields_offline(self):
+        base = "".join(CONFIG.values()) + "\n[docker.network_pool]\n"
+        self.assert_invalid(base + 'cidr = "10.250.0.1/16"\nprefix_length = 24\n',
+                            "docker.network_pool.cidr", "se requiere un CIDR IPv4 canónico")
+        self.assert_invalid(base + 'cidr = "10.250.0.0/16"\nprefix_length = true\n',
+                            "docker.network_pool.prefix_length", "se requiere un entero entre 16 y 30")
+        self.config.write_text(base + 'cidr = "10.250.0.0/16"\nprefix_length = 24\n')
+        result = self.doctor(self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("10.250.0.0/16", result.stdout)
+
     def test_merge_policy_requires_opt_in_and_valid_route_and_evidence(self):
         from masf.config import load
 

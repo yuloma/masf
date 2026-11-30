@@ -86,11 +86,11 @@ def invoke(role, job, cfg, workspace, inputs, owner, *, guard=None, on_activity=
     return {"result": result, "provider": job["repo"]["routing"][role]}
 
 
-def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None):
+def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None, **options):
     append("calls.jsonl", ["check", sha])
     if use_engine:
         return real_verify(
-            repo, config, workspace, sha, folder, owner, timeout, guard=guard
+            repo, config, workspace, sha, folder, owner, timeout, guard=guard, **options
         )
     (argv,) = repo["checks"]
     output = command(argv, cwd=workspace, timeout=10, guard=guard)

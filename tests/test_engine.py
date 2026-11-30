@@ -3,9 +3,10 @@
 import hashlib
 import json
 import os
+import subprocess
+import threading
 import tempfile
 import unittest
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
 from pathlib import Path
@@ -15,6 +16,7 @@ import yaml
 
 from masf.checks import compose_files, verify
 from masf.config import load
+from masf.network_smoke import live_profile, test_policy, test_reservations
 from masf.system import TaskStopped, command, docker_env
 from masf.worker import Worker
 
@@ -37,48 +39,46 @@ class ComposeChecks(unittest.TestCase):
         )
         self.repo["compose"]["files"] = ["postgres.yaml"]
         self.config = self.root / "config.toml"
+        self.policy = test_policy()
+        self.reservations = test_reservations()
+        self.network_job = {"repo_id": 1, "number": 1}
 
-    def run_profile(self, name, subnet):
-        import copy
-
-        repo = copy.deepcopy(self.repo)
+    def run_profile(self, name):
         folder = self.root / name
         folder.mkdir(mode=0o755)
         (folder / "schema.sql").write_text("CREATE TABLE probe(id int);")
         (folder / "tests").mkdir()
         (folder / "tests/smoke.sql").write_text("SELECT 1 FROM probe;")
-        if subnet:
-            override = name + ".yaml"
-            (self.root / override).write_text(
-                json.dumps(
-                    {
-                        "services": {},
-                        "networks": {
-                            "default": {"ipam": {"config": [{"subnet": subnet}]}}
-                        },
-                    }
-                )
-            )
-            repo["compose"]["files"].append(override)
         return verify(
-            repo,
+            self.repo,
             self.config,
             folder,
             name,
             self.root / ("evidence-" + name),
             "test",
-            60,
+            60, policy=self.policy, reservations=self.reservations, job=self.network_job,
         )
 
     def test_concurrent(self):
-        with ThreadPoolExecutor(2) as pool:
-            a = pool.submit(
-                self.run_profile, "base", os.getenv("MASF_SMOKE_BASE_SUBNET")
-            )
-            b = pool.submit(
-                self.run_profile, "candidate", os.getenv("MASF_SMOKE_CANDIDATE_SUBNET")
-            )
+        profile = yaml.safe_load(self.profile.read_text())
+        profile["services"]["app"]["networks"] = ["default", "isolated"]
+        profile["networks"]["isolated"] = {"internal": True}
+        self.profile.write_text(json.dumps(profile))
+        both_started = threading.Barrier(2)
+
+        def start_together(args, **kwargs):
+            output = command(args, **kwargs)
+            if "up" in args:
+                both_started.wait(30)
+            return output
+
+        with patch("masf.checks.command", side_effect=start_together), ThreadPoolExecutor(2) as pool:
+            a = pool.submit(self.run_profile, "base")
+            b = pool.submit(self.run_profile, "candidate")
             records = [a.result(), b.result()]
+        if self.policy:
+            blocks = [block for result in records for block in result["network_pool"]["subnets"].values()]
+            self.assertEqual(len(set(blocks)), 4)
         self.assertTrue(all(r["passed"] for r in records))
         self.assertNotEqual(records[0]["name"], records[1]["name"])
         for record in records:
@@ -96,9 +96,32 @@ class ComposeChecks(unittest.TestCase):
                 )
                 self.assertFalse(output)
 
+    def test_two_smoke_invocations(self):
+        if not self.policy:
+            self.skipTest("configure MASF_TEST_NETWORK_CONFIG to test concurrent pool use")
+        state = self.root / "smoke-state"
+        env = os.environ | {"MASF_TEST_NETWORK_STATE_DIR": str(state)}
+        script = ROOT / "examples/docker/smoke-profile.sh"
+
+        def smoke():
+            return subprocess.run(["bash", str(script)], env=env, capture_output=True,
+                                  text=True, timeout=180)
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: smoke(), range(2)))
+        all_projects = set()
+        for result in results:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("la base conserva su dato de control", result.stdout)
+            projects = json.loads(result.stdout.splitlines()[0])
+            self.assertEqual(len(projects), 2)
+            all_projects.update(projects)
+        self.assertEqual(len(all_projects), 4)
+        self.assertEqual(list((state / "network-pool").glob("masf-check-*.json")), [])
+
     def test_nonzero(self):
         self.repo["checks"] = [["sh", "-c", "exit 7"]]
-        record = self.run_profile("failure", os.getenv("MASF_SMOKE_BASE_SUBNET"))
+        record = self.run_profile("failure")
         self.assertFalse(record["passed"])
         self.assertEqual(record["commands"][-1]["code"], 7)
 
@@ -122,7 +145,7 @@ class ComposeChecks(unittest.TestCase):
             .replace("retries: 30", "retries: 1")
         )
         with self.assertRaisesRegex(RuntimeError, "unhealthy"):
-            self.run_profile("unhealthy", os.getenv("MASF_SMOKE_BASE_SUBNET"))
+            self.run_profile("unhealthy")
         self.assertFalse((self.root / "evidence-unhealthy/cleanup.json").exists())
 
     def test_recover_interrupted_cleanup(self):
@@ -135,7 +158,7 @@ class ComposeChecks(unittest.TestCase):
             patch("masf.checks.command", interrupt),
             self.assertRaisesRegex(RuntimeError, "controller stopped"),
         ):
-            self.run_profile("interrupted", os.getenv("MASF_SMOKE_BASE_SUBNET"))
+            self.run_profile("interrupted")
         evidence = self.root / "evidence-interrupted"
         name = json.loads((evidence / "checks.json").read_text())["name"]
         volume = [
@@ -150,6 +173,7 @@ class ComposeChecks(unittest.TestCase):
         job = {"repo_id": 1, "number": 1, "slug": "test/test"}
         worker = Worker(None, {}, self.config, self.root, self.root / "jobs", job)
         worker.evidence = self.root
+        worker.network_reservations = self.reservations
         worker.recover()
         self.assertFalse(command(volume))
         self.assertFalse((evidence / "cleanup.json").exists())
@@ -301,17 +325,10 @@ class PrivateComposeChecks(unittest.TestCase):
         return json.loads(self.docker("inspect", *ids))
 
     def start_control(self, profile):
-        project = "masf-control-test-" + uuid.uuid4().hex
-        env = docker_env() | {"MASF_WORKSPACE": str(self.source)}
-        stack = [
-            "docker", "compose", "--env-file", "/dev/null", "--project-directory",
-            str(profile.parent), "-p", project, "-f", str(profile),
-        ]
-        self.addCleanup(command, stack + ["down", "--volumes"], env=env)
-        command(stack + ["up", "-d", "--wait", "--wait-timeout", "60"], env=env)
+        project, execute = self.enterContext(live_profile(profile, self.source, policy=test_policy()))
 
         def sql(query):
-            return command(stack + ["exec", "-T", "app", *PSQL, query], env=env)
+            return execute(*PSQL, query)
 
         def snapshot():
             resources = self.inventory(project)
@@ -349,6 +366,8 @@ class PrivateComposeChecks(unittest.TestCase):
             "profiles/postgres.yaml", "approved.yaml"
         ))
         cfg = load(self.config)
+        if policy := test_policy():
+            cfg["docker"] = {"network_pool": policy}
         repo = cfg["repositories"][1]
         repo["setup"] = [PSQL + ["CREATE TABLE probe(id int)"]]
         shared_image = self.inspect(POSTGRES)[0]["Id"]
@@ -479,7 +498,9 @@ class PrivateComposeChecks(unittest.TestCase):
         self.assertEqual(record["profile_sha256"], hashlib.sha256(
             json.dumps(model, sort_keys=True).encode()
         ).hexdigest())
-        self.assertEqual(record["passed"], outcome in {"passed", "interrupted"})
+        self.assertEqual(record["passed"], outcome == "passed")
+        if outcome == "interrupted":
+            self.assertIn("controller stopped", record["cleanup_error"])
         observed = record["commands"]
         self.assertEqual([item["code"] for item in observed[:5]], [0] * 5)
         self.assertEqual([observed[i]["log"] for i in (1, 2, 4)], [revision, "0", "1"])

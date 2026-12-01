@@ -2,7 +2,7 @@ services:
   observer:
     image: "${MASF_CONTROLLER_IMAGE:-masf-controller:pilot}"
     pull_policy: never
-    command: ["--config", "/etc/masf/config.toml", "observe-api", "--port", "${MASF_OBSERVER_PORT:-8765}"]
+    command: ["--config", "/etc/masf/config.toml", "observe-api", "--port", "${MASF_OBSERVER_PORT:-8765}", "--read-only"]
     init: true
     restart: unless-stopped
     network_mode: host

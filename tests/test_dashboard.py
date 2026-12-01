@@ -30,13 +30,19 @@ OPERATOR = "Operadora de prueba"
 
 
 class DashboardFixture:
-    def start_dashboard(self):
+    def start_dashboard(self, *, local=False, permissions=None, operator=OPERATOR):
         config = self.root / "factory.toml"
         global_config, repo, _ = factory.CONFIG.read_text().split("[[repositories]]", 2)
         config.write_text(global_config + "[[repositories]]" + repo.replace("enabled = false", "enabled = true"))
         auth = self.root / "actions.json"
-        auth.touch(mode=0o600)
-        auth.write_text(json.dumps({"operator": OPERATOR, "token": TOKEN}))
+        if local:
+            with config.open("a") as source:
+                source.write("\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
+            auth = None
+        else:
+            auth.touch(mode=0o600)
+            auth.write_text(json.dumps({"operator": operator, "token": TOKEN,
+                                        "permissions": ["intervene"] if permissions is None else permissions}))
         for patcher in (patch("masf.queue.api", lambda *args, **kwargs: worker.api(*args, **kwargs)),
                         patch.dict(os.environ, {"MASF_JOBS_DIR": str(self.root / "jobs")})):
             patcher.start()
@@ -141,15 +147,156 @@ class DashboardFixture:
             self.assertEqual(observe.observe(self.worker.db, queue_api, self.cfg, {slug: 123}), 0)
 
 
-def create_fixture(test):
+def create_fixture(test, **options):
     class Fixture(DashboardFixture, factory.Delivery):
         pass
 
     fixture = Fixture()
     test.addCleanup(fixture.doCleanups)
     fixture.setUp()
-    fixture.start_dashboard()
+    fixture.start_dashboard(**options)
     return fixture
+
+
+class DashboardActionModes(unittest.TestCase):
+    def test_local_receipt_is_applied_once_and_audited_without_credentials(self):
+        app = create_fixture(self, local=True)
+        app.scenario()
+        self.assertEqual(app.run_ready(), 0)
+        self.assertFalse((app.root / "actions.json").exists())
+        path = JOB + "/actions"
+        status, context = app.request(path, token=None)
+        self.assertEqual(status, 200, context)
+        self.assertEqual(app.data()["actions_mode"], "local")
+        self.assertIn("answer", [offer["kind"] for offer in context["data"]["actions"]])
+        payload = app.payload("answer", evidence="Para Ana")
+        key = "local-action-retry"
+        self.assertEqual(app.request(path, payload | {"confirm": False}, key, token=None)[0], 422)
+        self.assertEqual(app.request(path, payload | {"revision": "stale"}, key, token=None)[0], 409)
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            results = list(threads.map(lambda _: app.request(path, payload, key, token=None), range(2)))
+        accepted = [body for status, body in results if status == 202]
+        self.assertTrue(accepted)
+        self.assertTrue(all(status == 202 or body["error"]["code"] == "decision_in_progress"
+                            for status, body in results))
+        receipt = accepted[0]["data"]
+        self.assertTrue(all(body["data"]["id"] == receipt["id"] for body in accepted))
+        self.assertEqual(receipt["operator"], "Operador local")
+        self.assertEqual(receipt["origin"], "api_local_unauthenticated")
+        app.server.shutdown()
+        app.server.server_close()
+        app.start_dashboard(local=True)
+        self.assertEqual(app.request(path, payload, key, token=None), (202, accepted[0]))
+        with closing(queue.connect(app.root / "state")) as reopened:
+            self.assertEqual(app.apply_pending(reopened), 0)
+            self.assertEqual(app.apply_pending(reopened), 0)
+        status, body = app.request(path, payload, key, token=None)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["data"]["id"], receipt["id"])
+        self.assertEqual(body["data"]["status"], "applied")
+        self.assertEqual(app.request(path + "/" + receipt["id"], token=None), (status, body))
+        entries = [op["decision"] for event in app.data(JOB + "/events") for op in event["operations"]]
+        self.assertEqual([(entry["id"], entry["origin"], entry["result"]) for entry in entries],
+                         [(receipt["id"], receipt["origin"], result) for result in ("accepted", "applied")])
+
+    def test_local_revalidates_scope_and_candidate_after_acceptance(self):
+        for changed in ("scope", "candidate"):
+            with self.subTest(changed=changed):
+                app = create_fixture(self, local=True)
+                app.scenario()
+                self.assertEqual(app.run_ready(), 0)
+                path = JOB + "/actions"
+                status, body = app.request(path, app.payload("answer", evidence="Para Ana"), token=None)
+                self.assertEqual(status, 202, body)
+                receipt = body["data"]
+                if changed == "scope":
+                    app.issue["body"] = "Alcance actualizado"
+                else:
+                    queue.save(app.worker.db, app.job, "needs_input", candidate="f" * 40)
+                self.assertEqual(app.apply_pending(), 0)
+                status, body = app.request(path + "/" + receipt["id"], token=None)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body["data"]["status"], "rejected")
+                self.assertEqual(body["data"]["error"]["code"], "revision_conflict")
+                self.assertEqual(app.data()["state"], "needs_input")
+
+    def test_same_operator_label_cannot_access_local_receipt_in_authenticated_mode(self):
+        app = create_fixture(self, local=True)
+        app.scenario()
+        self.assertEqual(app.run_ready(), 0)
+        path = JOB + "/actions"
+        payload = app.payload("answer", evidence="Para Ana")
+        key = "switch-authentication-mode"
+        status, body = app.request(path, payload, key, token=None)
+        self.assertEqual(status, 202, body)
+        app.server.shutdown()
+        app.server.server_close()
+        app.start_dashboard(operator=body["data"]["operator"])
+
+        context = app.context()
+        self.assertTrue(context["pending"])
+        self.assertIsNone(context["pending_receipt"])
+        self.assertEqual(app.request(path + "/" + body["data"]["id"])[0], 404)
+        status, conflict = app.request(path, payload, key)
+        self.assertEqual(status, 409, conflict)
+        self.assertEqual(conflict["error"]["code"], "idempotency_conflict")
+        self.assertEqual(app.apply_pending(), 0)
+
+    def test_rejected_headers_and_body_leave_both_modes_unchanged(self):
+        for local in (True, False):
+            with self.subTest(local=local):
+                app = create_fixture(self, local=local)
+                app.scenario()
+                self.assertEqual(app.run_ready(), 0)
+                path = JOB + "/actions"
+                host = f"127.0.0.1:{app.port}"
+                headers = [] if local else [("Authorization", "Bearer " + TOKEN)]
+                good_origin = "http://" + host
+                cases = (
+                    ([("Host", "example.invalid")], 400),
+                    ([("Host", host), ("Host", host)], 400),
+                    ([("Origin", "http://example.invalid")], 403),
+                    ([("Origin", good_origin)] * 2, 403),
+                    ([("Sec-Fetch-Site", "cross-site")], 403),
+                    ([("Sec-Fetch-Site", "same-origin")] * 2, 403),
+                )
+
+                def send(method, route, extra, body=None, media_type="application/json"):
+                    with closing(http.client.HTTPConnection("127.0.0.1", app.port, timeout=5)) as connection:
+                        manual_host = any(key == "Host" for key, _ in extra)
+                        connection.putrequest(method, route, skip_host=manual_host)
+                        for key, value in [*headers, *extra]:
+                            connection.putheader(key, value)
+                        if body is not None:
+                            connection.putheader("Content-Type", media_type)
+                            connection.putheader("Content-Length", str(len(body)))
+                            connection.putheader("Idempotency-Key", "reject-invalid-web-request")
+                        connection.endheaders(body)
+                        response = connection.getresponse()
+                        return response.status
+
+                before = app.data(), app.data(JOB + "/events")
+                payload = json.dumps(app.payload("answer")).encode()
+                for extra, expected in cases:
+                    self.assertEqual(send("GET", path, extra), expected)
+                    self.assertEqual(send("GET", path + "/" + "a" * 32, extra), expected)
+                    self.assertEqual(send("POST", path, extra, payload), expected)
+                self.assertEqual(send("POST", path, [], payload, "text/plain"), 400)
+                self.assertEqual(send("POST", path, [], b"{"), 400)
+                self.assertEqual((app.data(), app.data(JOB + "/events")), before)
+                self.assertEqual(app.worker.db.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0], 0)
+
+    def test_authenticated_actions_require_permission_on_every_route(self):
+        app = create_fixture(self, permissions=[])
+        app.scenario()
+        self.assertEqual(app.run_ready(), 0)
+        self.assertEqual(app.data()["actions_mode"], "authenticated")
+        path = JOB + "/actions"
+        for route, payload in ((path, None), (path, app.payload("answer")),
+                               (path + "/" + "a" * 32, None)):
+            for token, status in ((None, 401), ("invalid", 401), (TOKEN, 403)):
+                with self.subTest(route=route, is_post=payload is not None, status=status):
+                    self.assertEqual(app.request(route, payload, token=token)[0], status)
 
 
 class DashboardAPI(unittest.TestCase):

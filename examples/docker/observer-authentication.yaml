@@ -1,0 +1,12 @@
+services:
+  observer:
+    command: ["--config", "/etc/masf-installation/${MASF_OBSERVER_CONFIG_NAME:-pilot.toml}", "observe-api",
+              "--port", "${MASF_OBSERVER_PORT:-8765}",
+              "--actions-token-file", "/run/masf-observer/operator.json"]
+    volumes:
+      - type: bind
+        source: "${MASF_OBSERVER_TOKEN_FILE:?Define MASF_OBSERVER_TOKEN_FILE}"
+        target: /run/masf-observer/operator.json
+        read_only: true
+        bind:
+          create_host_path: false

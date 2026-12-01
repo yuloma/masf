@@ -645,15 +645,17 @@ def main():
     logs.add_argument("--pr", type=pull_target)
     logs.add_argument("--sha")
     subs.add_parser("serve")
-    observation = subs.add_parser("observe-api", help="Sirve la API local de solo lectura")
+    observation = subs.add_parser("observe-api", help="Sirve el dashboard local con acciones opcionales")
     observation.add_argument("--port", type=port, default=DEFAULT_PORT, help="Puerto TCP (por defecto %(default)s)")
+    observation.add_argument("--read-only", action="store_true", help="Deshabilita las acciones HTTP")
     observation.add_argument("--actions-token-file", type=Path, help="Archivo privado de credenciales del operador")
     args = parser.parse_args()
     config = (args.config or xdg("CONFIG", ".config") / "config.toml").absolute()
     db = None
     try:
         if args.cmd == "observe-api":
-            serve_observation(xdg("STATE", ".local/state"), config, args.port, args.actions_token_file)
+            serve_observation(xdg("STATE", ".local/state"), config, args.port, args.actions_token_file,
+                              read_only=args.read_only)
             return 0
         cfg = load(config)
         if args.cmd == "doctor":

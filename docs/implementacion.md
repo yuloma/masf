@@ -269,22 +269,33 @@ La aceptación local de las mutaciones requiere el simulador con precondición s
 
 ## Adaptador de controles de ub-mode
 
-El perfil `[repositories.ub_mode]` es opcional. Si se omite, el informe del
-candidato registra `disabled`, el motivo y el alcance, y no invoca herramientas.
-Esto permite continuar con Python u otros lenguajes usando los checks ordinarios
-y la revisión, y conserva la entrega y declaración de la skill. Al configurar
-el perfil, sus controles son obligatorios: un lenguaje sin soporte o una
-herramienta no disponible impiden aprobar el candidato. Los cambios del perfil
-invalidan la evidencia anterior; la reanudación comprueba el mismo candidato.
+Los controles se ejecutan sobre el código del ámbito configurado, Python por
+defecto. Las rutas de lenguajes fuera de ese ámbito se conservan en
+`scope.unsupported` y en `unsupported_paths` del resumen, como no evaluadas por
+falta de herramienta. No impiden comprobar Python: los hallazgos y errores de
+sus controles mantienen su efecto bloqueante. Si no queda código aplicable,
+se devuelve `not_applicable` sin invocar herramientas. Los enlaces simbólicos y
+otras entradas Git que no son archivos regulares provocan un error técnico,
+no se omiten como si fueran un lenguaje sin soporte.
+
+La ausencia de `[repositories.ub_mode]` no desactiva los controles: si hay Python
+aplicable, la falta del comando aprobado bloquea el trabajo. El operador debe
+preparar y configurar el adaptador antes de reanudar. Las rutas sin evaluar
+aparecen en el dashboard, la API, el artefacto y el resumen del PR. No se
+presentan como código aprobado. Se conservan los checks ordinarios, la revisión,
+las protecciones y la entrega y declaración de la skill.
 
 **Criterio de aceptación.** Con Git temporal, proveedores y Docker simulados,
 `python3 -m unittest tests.test_ub_mode tests.test_factory.Delivery -v` verifica
-que un candidato Python o mixto sin perfil continúa con estado `disabled`,
-conserva su alcance y no llama al adaptador. La reanudación de un fallo heredado
-recomprueba el mismo SHA sin otra construcción y reutiliza los checks vigentes
-tras un reinicio. Activar el perfil invalida esa evidencia y vuelve a bloquear
-ante código sin soporte; las pruebas existentes mantienen los fallos por
-hallazgos, infraestructura, checks ordinarios y revisión.
+que un candidato Python/JavaScript ejecuta los controles Python y conserva las
+rutas sin evaluar. Los hallazgos, informes inválidos y la falta del adaptador
+siguen bloqueando. Un candidato solo JavaScript registra `not_applicable`. La
+reanudación después de configurar el adaptador comprueba el mismo SHA sin otra
+construcción y reutiliza los checks vigentes tras un reinicio. La evidencia
+antigua `disabled` no permite eludir los controles. La aceptación
+`tests.test_ub_engine.UbModeEngine.test_mixed_python_javascript_checks_on_runner_and_compose`
+ejecuta las herramientas reales con un caso conforme y un mutante superviviente
+en runner y Compose, y exige los mismos resultados que al analizar solo Python.
 
 Configura `repositories.ub_mode.command` como argv de un ejecutable preparado
 bajo `/opt/masf-tools` y `test_command` como el argv de las pruebas aprobadas.

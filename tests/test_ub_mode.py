@@ -206,15 +206,33 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(result["status"], "findings")
                 self.assertEqual([item["tool"] for item in result["findings"]], [name])
 
-    def test_omitted_profile_disables_controls_for_python_and_mixed_scopes(self):
-        for selection in (self.selection, self.selection | {"unsupported": ["app.js"]},
-                          ub_checks.empty_scope()):
+    def test_missing_adapter_does_not_disable_python_controls(self):
+        for selection in (self.selection, self.selection | {"unsupported": ["app.js"]}):
             with self.subTest(scope=selection):
                 result = ub_checks.run({}, selection, self.fail, lambda: 60)
-                self.assertEqual(result["status"], "disabled")
-                self.assertIn("repositories.ub_mode", result["reason"])
+                self.assertEqual(result["status"], "technical_error")
+                self.assertIn("repositories.ub_mode.command", result["reason"])
                 self.assertEqual(result["scope"], selection)
                 self.assertNotIn("report", result)
+
+    def test_unsupported_languages_do_not_skip_applicable_controls_or_findings(self):
+        self.selection["unsupported"] = ["app.js"]
+        for score, expected in ((1, "passed"), (10, "findings")):
+            with self.subTest(status=expected):
+                result = self.run_control(lambda r: r["crapper"]["metrics"][0].update(score=score))
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["unsupported_paths"], ["app.js"])
+                self.assertIn("report", result)
+        failed = self.run_control(lambda r: r.update(baseline="failed"))
+        self.assertEqual(failed["status"], "technical_error")
+        self.assertEqual(failed["unsupported_paths"], ["app.js"])
+
+    def test_only_unsupported_code_is_not_evaluated(self):
+        selection = ub_checks.empty_scope() | {"unsupported": ["app.js"]}
+        result = ub_checks.run({}, selection, self.fail, lambda: 60)
+        self.assertEqual(result["status"], "not_applicable")
+        self.assertEqual(result["unsupported_paths"], ["app.js"])
+        self.assertNotIn("report", result)
 
     def test_technical_applicability_and_operator_exception(self):
         for edit in (
@@ -236,8 +254,7 @@ class ControlTests(unittest.TestCase):
             def fail(*_, **__):
                 raise exc
             self.assertEqual(ub_checks.run(self.policy, self.selection, fail, lambda: 60)["status"], status)
-        for selection, expected in ((ub_checks.empty_scope(), "not_applicable"),
-                                    (self.selection | {"unsupported": ["server.go"]}, "unsupported")):
+        for selection, expected in ((ub_checks.empty_scope(), "not_applicable"),):
             result = ub_checks.run(self.policy, selection, self.fail, lambda: 60)
             self.assertEqual(result["status"], expected)
 
@@ -350,12 +367,17 @@ class ControlTests(unittest.TestCase):
         base = git("rev-parse", "HEAD")
         git("mv", "source.txt", "source.py")
         (repo / "entrypoint").write_text("#!/bin/sh\nexit 0\n")
+        (repo / "linked.py").symlink_to("source.py")
         git("add", ".")
         git("commit", "-m", "candidate")
         candidate = git("rev-parse", "HEAD")
         selection = ub_checks.scope(git, base, base, candidate, {})
         self.assertEqual(selection["ranges"], {"source.py": [[1, None]]})
         self.assertEqual(selection["unsupported"], ["entrypoint"])
+        self.assertEqual(selection["invalid_entries"], ["linked.py"])
+        result = ub_checks.run(self.policy, selection, self.fail, lambda: 60)
+        self.assertEqual(result["status"], "technical_error")
+        self.assertIn("linked.py", result["reason"])
 
     def test_runner_and_compose_route_approved_commands_and_persist_artifacts(self):
         workspace = self.root / "work"

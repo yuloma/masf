@@ -81,7 +81,7 @@ class QualityFixture:
         "uncovered": (UNCOVERED, TESTS + BOUNDARIES),
     }
 
-    def export(self, work, source, tests, policy, *, base_source=None):
+    def export(self, work, source, tests, policy, *, base_source=None, extra_files=None):
         work.mkdir()
         repository = work / "git"
         command(["git", "init", "--quiet", str(repository)])
@@ -98,6 +98,8 @@ class QualityFixture:
         base = git("rev-parse", "HEAD")
         (repository / "app.py").write_text(source, encoding="utf-8")
         (repository / "verify.py").write_text(tests, encoding="utf-8")
+        for name, contents in (extra_files or {}).items():
+            (repository / name).write_text(contents, encoding="utf-8")
         git("add", ".")
         git("commit", "-m", "Candidate")
         candidate = git("rev-parse", "HEAD")
@@ -152,9 +154,10 @@ class UbModeEngine(QualityFixture, unittest.TestCase):
                            env=docker_env())
         print(f"ub-mode check image {TOOL_IMAGE} {image_id}", flush=True)
 
-    def run_fixture(self, work, source, tests, *, compose, name, base_source=None):
+    def run_fixture(self, work, source, tests, *, compose, name, base_source=None, extra_files=None):
         policy = self.policy("/opt/masf-tools/ub-mode-check")
-        workspace, candidate, selection = self.export(work, source, tests, policy, base_source=base_source)
+        workspace, candidate, selection = self.export(work, source, tests, policy,
+                                                      base_source=base_source, extra_files=extra_files)
         if base_source is not None:
             self.assertEqual(selection["ranges"], {"app.py": [[2, 2]]})
         repo = {"runner_image": TOOL_IMAGE, "setup": [], "checks": [policy["test_command"]], "ub_mode": policy}
@@ -181,6 +184,19 @@ class UbModeEngine(QualityFixture, unittest.TestCase):
         self.assertEqual(report["scope"]["candidate"], candidate)
         self.assert_control(report, name)
         self.assertEqual(result["passed"], name == "passed")
+        if extra_files:
+            self.assertEqual(report["scope"]["changed"], ["app.py"])
+            self.assertEqual(report["unsupported_paths"], sorted(extra_files))
+            self.assertEqual(result["ub_mode"]["unsupported_paths"], sorted(extra_files))
+
+    def test_mixed_python_javascript_checks_on_runner_and_compose(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("MASF_JOBS_DIR")) as directory:
+            for compose in (False, True):
+                for name in ("passed", "mutator"):
+                    with self.subTest(compose=compose, scenario=name):
+                        work = Path(directory) / f"{compose}-{name}"
+                        self.run_fixture(work, *self.scenarios[name], compose=compose, name=name,
+                                         extra_files={"app.js": "const value = 1;\n"})
 
     def test_python_quality_controls_on_runner_and_compose(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("MASF_JOBS_DIR")) as directory:

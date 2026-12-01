@@ -78,7 +78,8 @@ def check_report(value):
     return fields(value, "sha passed failure_kind retryable stage_attempt service profile_sha256") | {
         "commands": commands,
         **({"ub_mode": fields(value["ub_mode"], "status paths")
-            | {"findings": control_findings(value["ub_mode"].get("findings"))}}
+            | {"findings": control_findings(value["ub_mode"].get("findings")),
+               "unsupported_paths": strings(items(value["ub_mode"].get("unsupported_paths"))[:100])}}
            if mapping(value.get("ub_mode")) else {}),
     }
 
@@ -98,6 +99,7 @@ def control_report(value):
             "changes": [fields(item, "status path previous_path") for item in items(scope.get("changes"))[:100]],
             "changed": strings(items(scope.get("changed"))[:100]),
             "unsupported": strings(items(scope.get("unsupported"))[:100]),
+            "invalid_entries": strings(items(scope.get("invalid_entries"))[:100]),
         },
         "tools": fields(value.get("tools"), "crapper dryer mutator"),
         "findings": control_findings(value.get("findings")),

@@ -744,7 +744,7 @@ class Worker:
             expected_controls = digest(filtered(configured_controls or {}))
             prior_controls = report.get("ub_mode") or {}
             controls_changed = (prior_controls.get("configuration") != expected_controls
-                                or prior_controls.get("status") not in {"passed", "not_applicable", "disabled"})
+                                or prior_controls.get("status") not in {"passed", "not_applicable"})
             if report.get("sha") != candidate or not report.get("passed") or controls_changed:
                 report = self.test(candidate)
                 if not report["passed"]:
@@ -1089,6 +1089,9 @@ class Worker:
                     f"en [el SHA comprobado](https://github.com/{j['slug']}/commit/{sha}).\n"
                     f"- Evidencia local: intento `{attempt}`, informe `{(controls or {}).get('artifact')}`.\n"
                 )
+                if (controls or {}).get("unsupported_paths"):
+                    body += ("- Rutas sin evaluar por falta de herramienta: "
+                             + ", ".join(controls["unsupported_paths"]) + ".\n")
             payload = dict(
                 title=j["title"],
                 body=clean(body),

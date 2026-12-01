@@ -548,7 +548,8 @@ function checkReport(report) {
     node("h3", "Resultado de checks locales"),
     fields([["SHA", sha(report.sha)], ["Correcto", report.passed], ["Tipo de fallo", report.failure_kind],
       ["Perfil", report.profile_sha256], ["Servicio", report.service],
-      ["Controles ub-mode", report.ub_mode?.status], ["Rutas evaluadas", report.ub_mode?.paths]]),
+      ["Controles ub-mode", report.ub_mode?.status], ["Rutas evaluadas", report.ub_mode?.paths],
+      ["Rutas sin evaluar por falta de herramienta", report.ub_mode?.unsupported_paths?.join(", ")]]),
     report.commands?.length ? node("ol", report.commands.map(command =>
       node("li", "Código " + value(command.code) + " · Duración " + value(command.seconds) + " s"))) : null,
   ];

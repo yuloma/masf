@@ -268,12 +268,15 @@ históricos conservan la evidencia existente. Si se reanuda un candidato
 pendiente de publicar con checks que carecen de la evidencia de ub-mode, el
 controlador vuelve a comprobar el mismo SHA y somete el resultado a revisión.
 
-El perfil `[repositories.ub_mode]` activa los controles de código de forma
-explícita. Si se omite, se registra `disabled` con su motivo y alcance sin
-ejecutar herramientas. Se mantienen los checks ordinarios, la revisión y las
-protecciones, así como la entrega y declaración de la skill. Un resultado
-`disabled` no acredita la aprobación de los controles de calidad. La falta de
-herramientas o un lenguaje sin soporte bloquean cuando el perfil está configurado.
+Los controles se aplican al código del ámbito configurado, Python por defecto.
+Un candidato mixto conserva los controles sobre Python y registra los otros
+lenguajes en `unsupported_paths` como no evaluados por falta de herramienta.
+Estas rutas no ocultan hallazgos ni errores del código aplicable. Si no hay
+código aplicable, el resultado es `not_applicable` sin invocar herramientas.
+La ausencia del perfil o del adaptador ante código Python sigue siendo un
+error bloqueante. No se admite `disabled` como evidencia de checks vigentes.
+Los checks ordinarios, CI, revisión y protecciones conservan su efecto sobre
+el trabajo completo. Las entradas Git no regulares siguen bloqueando.
 
 Los controles del candidato usan el diff acumulado entre base y candidato en el
 almacén Git y registran también el SHA de entrada al intento. Se envían rutas
@@ -286,8 +289,9 @@ eliminaciones sin analizar archivos ausentes. Dryer compara con el resto del
 código del ámbito y distingue deuda que queda fuera de los rangos modificados.
 CRAP debe ser menor que 10 con cobertura válida. Las duplicaciones desde 0,8 y
 los sitios de mutación supervivientes o sin cubrir bloquean la aprobación, salvo
-las equivalencias registradas por el operador. Un ámbito sin código aplicable,
-un lenguaje sin cobertura del perfil y un fallo técnico tienen estados propios.
+las equivalencias registradas por el operador. Un ámbito sin código aplicable y
+un fallo técnico tienen estados propios. Las rutas de lenguajes fuera del
+perfil se registran como no evaluadas.
 El adaptador Python usa el comando de pruebas aprobado con cobertura medida en
 una copia privada y ejecuta cada mutante en una copia independiente. Los
 informes registran la identidad efectiva de las herramientas y del parser,

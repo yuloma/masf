@@ -420,112 +420,109 @@ class Delivery(TemporaryTest):
               patch.object(worker.checks, "command", return_value="")):
             self.worker.process()
         self.assertEqual(self.job["published_head"], candidate)
-        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "disabled")
+        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "not_applicable")
         self.assertEqual(self.roles, ["plan", "build", "review"])
         self.assertEqual(len(self.prs), 1)
 
-    def test_omitted_controls_allow_mixed_candidate_with_skill_and_checks(self):
+    def quality_command(self, argv, **options):
+        if argv[-1] != "/opt/masf-tools/ub-mode-check":
+            return ""
+        request = json.loads(options["stdin"])
+        report = {key: request[key] for key in ("version", "run", "scope", "tools")}
+        if request["mode"] == "preflight":
+            return json.dumps(report | {"available": True})
+        self.assertEqual(request["scope"]["changed"], ["app.py"])
+        self.assertEqual(request["scope"]["unsupported"], ["app.js"])
+        return json.dumps(report | {
+            "baseline": "passed",
+            "crapper": {"coverage": {"app.py": 1}, "metrics": [
+                {"path": "app.py", "site": "module", "score": 1, "start": 1, "end": 1}]},
+            "dryer": {"scanned": ["app.py"], "duplicates": []},
+            "mutator": {"baseline": "passed", "sites": [
+                {"path": "app.py", "site": "constant", "status": "killed", "line": 1}]},
+        })
+
+    def mixed_agent(self, role, job, cfg, workspace, *args, **kwargs):
+        result = self.agent(role, job, cfg, workspace, *args, **kwargs)
+        if role == "build":
+            (workspace / "app.js").write_text("const value = 1;\n")
+        return result
+
+    def test_mixed_candidate_runs_python_controls_and_records_unsupported_paths(self):
         self.changed = "app.py"
-
-        def mixed_agent(role, job, cfg, workspace, *args, **kwargs):
-            result = self.agent(role, job, cfg, workspace, *args, **kwargs)
-            if role == "build":
-                (workspace / "app.js").write_text("const value = 1;\n")
-            return result
-
-        with (patch.object(providers, "invoke", mixed_agent),
+        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/ub-mode-check"], "test_command": ["test"]}
+        with (patch.object(providers, "invoke", self.mixed_agent),
               patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
-              patch.object(worker.checks, "command", return_value="") as docker):
+              patch.object(worker.checks, "command", side_effect=self.quality_command)):
             self.worker.process()
-
         self.assertEqual(self.job["state"], "pr_open")
         self.assertEqual(self.roles, ["plan", "build", "review"])
-        self.assertEqual(self.job["rounds"], 1)
         report = self.job["checks"]["ub_mode"]
-        self.assertEqual(report["status"], "disabled")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["unsupported_paths"], ["app.js"])
         artifact = json.loads((self.worker.evidence / report["artifact"]).read_text())
         self.assertEqual(artifact["scope"]["changed"], ["app.py"])
         self.assertEqual(artifact["scope"]["unsupported"], ["app.js"])
-        self.assertTrue(self.job["checks"]["commands"])
-        self.assertTrue(all(entry["code"] == 0 for entry in self.job["checks"]["commands"]))
-        self.assertFalse(any("/opt/masf-tools/ub-mode-check" in call.args[0]
-                             for call in docker.call_args_list))
-        self.assertIn("Entrega del controlador: transport_completed", self.prs[0]["body"])
         self.assertIn("Activación declarada: sí", self.prs[0]["body"])
-        self.assertIn("Controles observados: disabled", self.prs[0]["body"])
+        self.assertIn("Controles observados: passed", self.prs[0]["body"])
+        self.assertIn("Rutas sin evaluar por falta de herramienta: app.js", self.prs[0]["body"])
 
-    def test_configured_controls_still_reject_unsupported_code(self):
+    def test_missing_adapter_blocks_python_in_mixed_candidate(self):
+        self.assert_missing_adapter_blocks_mixed_candidate()
+
+    def test_javascript_only_is_recorded_as_not_evaluated(self):
         self.changed = "app.js"
-        self.assert_configured_controls_reject_unsupported_code()
-
-    def assert_configured_controls_reject_unsupported_code(self):
-        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/ub-mode-check"], "test_command": ["test"]}
-
-        def docker(argv, **options):
-            if argv[-1] != "/opt/masf-tools/ub-mode-check":
-                return ""
-            request = json.loads(options["stdin"])
-            self.assertEqual(request["mode"], "preflight")
-            return json.dumps({key: request[key] for key in ("version", "run", "scope", "tools")}
-                              | {"available": True})
-
         with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
-              patch.object(worker.checks, "command", side_effect=docker),
-              self.assertRaisesRegex(RuntimeError, "Código sin herramienta aplicable")):
+              patch.object(worker.checks, "command", return_value="")):
+            self.worker.process()
+        self.assertEqual(self.job["state"], "pr_open")
+        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "not_applicable")
+        self.assertEqual(self.job["checks"]["ub_mode"]["unsupported_paths"], ["app.js"])
+        self.assertIn("Rutas sin evaluar por falta de herramienta: app.js", self.prs[0]["body"])
+
+    def test_disabled_evidence_cannot_bypass_python_controls(self):
+        self.assert_missing_adapter_blocks_mixed_candidate()
+        self.job["checks"].update(passed=True, ub_mode={
+            "status": "disabled", "configuration": worker.digest({})})
+        with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
+              patch.object(worker.checks, "command", return_value=""),
+              self.assertRaisesRegex(RuntimeError, "Falta repositories.ub_mode.command")):
             self.worker.process()
         self.assertFalse(self.job["checks"]["passed"])
-        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "unsupported")
         self.assertEqual(self.roles, ["plan", "build"])
         self.assertEqual(self.prs, [])
 
-    def test_resume_rechecks_failed_controls_once_without_rebuilding(self):
-        self.changed = "app.js"
-        real_test = worker.Worker.test.__get__(self.worker)
-        with (patch.object(self.worker, "test", real_test),
+    def assert_missing_adapter_blocks_mixed_candidate(self):
+        self.changed = "app.py"
+        with (patch.object(providers, "invoke", self.mixed_agent),
+              patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
               patch.object(worker.checks, "command", return_value=""),
-              patch.object(worker.ub_checks, "run", return_value={
-                  "status": "unsupported", "reason": "Código sin herramienta aplicable"}),
-              self.assertRaisesRegex(RuntimeError, "Código sin herramienta aplicable")):
+              self.assertRaisesRegex(RuntimeError, "Falta repositories.ub_mode.command")):
             self.worker.process()
+        self.assertFalse(self.job["checks"]["passed"])
+        self.assertEqual(self.roles, ["plan", "build"])
+        self.assertEqual(self.prs, [])
+
+    def test_resume_after_configuring_adapter_preserves_candidate_and_round(self):
+        self.assert_missing_adapter_blocks_mixed_candidate()
         candidate = self.job["candidate"]
+        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/ub-mode-check"], "test_command": ["test"]}
 
         def interrupted(role, *args, **kwargs):
             self.assertEqual(role, "review")
             raise KeyboardInterrupt("restart after checks")
 
-        with (patch.object(self.worker, "test", real_test),
-              patch.object(worker.checks, "command", return_value=""),
+        with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
+              patch.object(worker.checks, "command", side_effect=self.quality_command),
               patch.object(providers, "invoke", interrupted),
               self.assertRaises(KeyboardInterrupt)):
             self.worker.process()
-        self.assertTrue(self.job["checks"]["passed"])
-        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "disabled")
-
         with patch.object(self.worker, "test", side_effect=AssertionError("checks already current")):
             self.worker.process()
         self.assertEqual(self.job["published_head"], candidate)
         self.assertEqual(self.roles, ["plan", "build", "review"])
         self.assertEqual(self.job["rounds"], 1)
         self.assertEqual(len(self.prs), 1)
-
-    def test_enabling_controls_invalidates_disabled_evidence(self):
-        self.changed = "app.js"
-
-        def interrupted(role, *args, **kwargs):
-            if role == "review":
-                raise KeyboardInterrupt("enable controls before review")
-            return self.agent(role, *args, **kwargs)
-
-        real_test = worker.Worker.test.__get__(self.worker)
-        with (patch.object(self.worker, "test", real_test),
-              patch.object(worker.checks, "command", return_value=""),
-              patch.object(providers, "invoke", interrupted),
-              self.assertRaises(KeyboardInterrupt)):
-            self.worker.process()
-        candidate = self.job["candidate"]
-        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "disabled")
-        self.assert_configured_controls_reject_unsupported_code()
-        self.assertEqual(self.job["candidate"], candidate)
 
     def test_ub_mode_controls_use_candidate_sha_and_publish_distinct_evidence(self):
         self.changed = "app.py"

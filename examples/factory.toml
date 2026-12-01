@@ -59,8 +59,9 @@ setup = []
 checks = [["python3", "-m", "unittest", "discover", "-s", "tests"]]
 protected_paths = [".github/workflows/**"]
 
-# Controles de código. Activar al preparar y aprobar el adaptador en la imagen.
-# Sin esta tabla, los controles se registran como disabled; la skill sigue activa.
+# Perfil de herramientas. Preparar y aprobar la imagen antes de admitir Python.
+# Necesario para comprobar Python; omitirlo no desactiva sus controles.
+# Otros lenguajes quedan registrados como no evaluados y no impiden analizar Python.
 # Para Python, prepara el runner o servicio Compose con tools/ub-mode/Dockerfile.
 # test_command se ejecuta en una copia con rutas relativas y mide cobertura Python.
 # [repositories.ub_mode]

@@ -49,7 +49,7 @@ def location(start, end=None):
 def empty_scope(sha=None):
     return {"base": sha, "input_sha": sha, "candidate": sha, "changes": [],
             "changed": [], "ranges": {}, "comparison": [], "blobs": {},
-            "ignored": {}, "unsupported": []}
+            "ignored": {}, "unsupported": [], "invalid_entries": []}
 
 
 def scope(git, base, input_sha, candidate, policy):
@@ -69,7 +69,7 @@ def scope(git, base, input_sha, candidate, policy):
             tracked[path] = (mode, blob)
     suffixes = policy.get("suffixes", DEFAULT_SUFFIXES)
     excludes = policy.get("exclude", {})
-    changed, ignored, unsupported = {}, {}, []
+    changed, ignored, unsupported, invalid_entries = {}, {}, [], []
     for change in changes:
         path = change["path"]
         suffix = PurePosixPath(path).suffix.lower()
@@ -92,8 +92,9 @@ def scope(git, base, input_sha, candidate, policy):
                 changed[path] = ranges
             else:
                 ignored[path] = {"status": "not_applicable", "reason": "Contenido idéntico en base y candidato"}
-        elif (tracked[path][0] != "100644"
-              or suffix not in NON_CODE and PurePosixPath(path).name not in NON_CODE_NAMES):
+        elif tracked[path][0] not in {"100644", "100755"}:
+            invalid_entries.append(path)
+        elif suffix not in NON_CODE and PurePosixPath(path).name not in NON_CODE_NAMES:
             unsupported.append(path)
         else:
             ignored[path] = {"status": "not_applicable", "reason": "Fuera de las extensiones de código configuradas y conocidas"}
@@ -105,7 +106,7 @@ def scope(git, base, input_sha, candidate, policy):
     return {"base": base, "input_sha": input_sha, "candidate": candidate, "changes": changes,
             "changed": sorted(changed), "ranges": changed, "comparison": sorted(comparison),
             "blobs": {path: tracked[path][1] for path in comparison},
-            "ignored": ignored, "unsupported": sorted(unsupported)}
+            "ignored": ignored, "unsupported": sorted(unsupported), "invalid_entries": sorted(invalid_entries)}
 
 
 def number(value, minimum, maximum=None):
@@ -200,13 +201,13 @@ def bound_report(output, request):
 
 
 def run(policy, selection, execute, remaining, *, preflight=False):
-    if not policy:
-        return {"status": "disabled", "reason": "Perfil repositories.ub_mode no configurado", "scope": selection}
-    if not preflight and selection["unsupported"]:
-        return {"status": "unsupported", "reason": "Código sin herramienta aplicable", "scope": selection}
+    result = {"scope": selection, "unsupported_paths": selection["unsupported"]}
+    if not preflight and selection.get("invalid_entries"):
+        return result | {"status": "technical_error", "reason": "Entradas Git no analizables: "
+                         + ", ".join(selection["invalid_entries"])}
     if not preflight and not selection["changed"]:
-        return {"status": "not_applicable", "reason": "Sin código aplicable en el candidato", "scope": selection}
-    result = {"scope": selection, "tools": TOOLS}
+        return result | {"status": "not_applicable", "reason": "Sin código aplicable en el candidato"}
+    result["tools"] = TOOLS
     argv = policy.get("command")
     if not argv:
         return result | {"status": "technical_error", "reason": "Falta repositories.ub_mode.command"}

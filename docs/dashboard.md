@@ -65,3 +65,13 @@ MASF_DASHBOARD_BROWSER=1 MASF_DASHBOARD_EVIDENCE=/tmp/masf-dashboard-evidence \
 ```
 
 Las capturas numeradas cubren cola, etapa activa en móvil, trabajo terminado, error de autenticación, conflicto, respuesta, ruta protegida, checks, reanudación completa, timeout y reparación de CI. La prueba sigue la aceptación y la aplicación mediante el recibo y comprueba que la cronología muestra el avance del mismo trabajo. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
+
+## Cobertura de los controles de calidad
+
+El resultado de checks locales muestra las rutas sin evaluar por falta de
+herramienta. En un candidato mixto, `passed` describe los controles sobre las
+rutas aplicables, Python por defecto; no acredita el análisis de JavaScript u
+otros lenguajes enumerados como no evaluados. Si solo cambia código sin soporte,
+se muestra `not_applicable` y sus rutas. Los checks ordinarios y la revisión
+siguen ejecutándose. La ausencia del adaptador para Python produce un error
+bloqueante que requiere corregir el registro y reanudar el trabajo.

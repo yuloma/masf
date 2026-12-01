@@ -3,12 +3,40 @@
 Mantén el controlador habitual (`masf --config /ruta/privada/config.toml serve`). El dashboard comparte su registro, estado y evidencia. Ejecuta el servidor HTTP en otra terminal del mismo host y abre `http://127.0.0.1:8765/dashboard/`.
 
 ```bash
-masf --config /ruta/privada/config.toml observe-api
+masf --config /ruta/privada/config.toml observe-api --read-only
 ```
 
 Usa el directorio de estado de la instalación (`$XDG_STATE_HOME/masf`, por defecto `~/.local/state/masf`). El observador con montajes de solo lectura también sirve esta vista. `--port` cambia el puerto del HTTP. [API de observación y despliegue](observacion.md).
 
-## Intervenir desde el navegador
+## Elegir el modo de intervención
+
+La tabla `[observer.actions]` separa la habilitación de las acciones de la autenticación. Colócala al nivel superior del TOML, por ejemplo al final del archivo.
+
+| Modo | Configuración y arranque |
+| --- | --- |
+| Solo observación | `enabled = false` y arranque sin `--actions-token-file`. El valor de `require_authentication` es independiente. |
+| Acciones locales | `enabled = true`, `require_authentication = false` y arranque sin `--actions-token-file`. |
+| Acciones autenticadas | `enabled = true`, `require_authentication = true` y arranque con `--actions-token-file`. |
+
+`require_authentication` vale `true` por defecto. Si se omite `enabled`, la única habilitación implícita es el arranque existente con `--actions-token-file`. El archivo es obligatorio cuando se habilitan acciones autenticadas. El arranque rechaza un archivo de token si se deshabilitan explícitamente las acciones o la autenticación. Ambas opciones son booleanas y la tabla solo admite esas dos claves. `--read-only` mantiene la observación incluso con acciones habilitadas en el TOML y es incompatible con `--actions-token-file`. Reinicia el observador para aplicar cambios.
+
+Para una instalación personal de confianza, configura el modo local.
+
+```toml
+[observer.actions]
+enabled = true
+require_authentication = false
+```
+
+```bash
+masf --config /ruta/privada/config.toml observe-api --port 8765
+```
+
+El modo local confía en quienes puedan alcanzar el loopback del servicio. Esto incluye procesos y usuarios del host y a quienes tengan acceso a través de un túnel o un reenvío. En este modo, el recibo y la cronología muestran la etiqueta `Operador local` y el origen **Local sin autenticación**. La etiqueta identifica el modo de operación y carece de verificación personal.
+
+### Exigir autenticación
+
+Para exigir autenticación desde una instalación local, conserva `enabled = true`, cambia `require_authentication` a `true` y reinicia el observador con el archivo mostrado abajo. En Docker, añade también el override de autenticación y recrea el contenedor. [Despliegue de intervenciones](observacion.md#intervenciones-en-docker).
 
 En el host central, crea un archivo privado con la identidad del operador y un token aleatorio. Este ejemplo crea el archivo solo si su nombre está libre.
 
@@ -28,7 +56,9 @@ masf --config /ruta/privada/config.toml observe-api --port 8765 \
   --actions-token-file /ruta/privada/dashboard-operator.json
 ```
 
-Ejecuta este modo con acceso de escritura al estado, lectura de las copias conservadas y las credenciales de GitHub de la instalación para revalidar la issue y el PR. Conserva los mismos valores de `XDG_STATE_HOME`, `XDG_DATA_HOME` y `MASF_JOBS_DIR` que el controlador. El puerto sirve únicamente en loopback. Conserva el archivo de credenciales y el directorio de estado fuera de los montajes de agentes y checks. Una lista `permissions` vacía concede solo el acceso de observación disponible en loopback. Reinicia el servicio HTTP después de cambiar el archivo de autenticación. El Compose del observador monta el estado en solo lectura.
+Ambos modos de intervención requieren escritura en el estado, lectura de las copias conservadas y acceso a GitHub para consultar la issue, el PR y sus referencias. Conserva los mismos valores de `XDG_STATE_HOME`, `XDG_DATA_HOME` y `MASF_JOBS_DIR` que el controlador. El puerto sirve únicamente en loopback. Conserva el archivo de credenciales y el directorio de estado fuera de los montajes de agentes y checks. Una lista `permissions` vacía concede solo el acceso de observación disponible en loopback. Reinicia el servicio HTTP después de cambiar el archivo de autenticación.
+
+### Enviar una decisión
 
 Para operar desde otro equipo, abre un túnel SSH autenticado y visita `http://127.0.0.1:8765/dashboard/` en tu navegador local.
 
@@ -36,7 +66,7 @@ Para operar desde otro equipo, abre un túnel SSH autenticado y visita `http://1
 ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 operador@host-central
 ```
 
-En **Intervenciones**, abre el trabajo y escribe el token en **Consultar acciones**. La pestaña lo conserva en memoria mientras mantienes abierto el detalle. La bandeja distingue preguntas, cambios de alcance y bloqueos. El detalle muestra los SHAs y evidencia, el efecto previsto de cada acción y el recibo. El token identifica al operador indicado en el archivo.
+En **Intervenciones**, abre el trabajo. En modo local, el detalle carga directamente los formularios disponibles. En modo autenticado, escribe el token y pulsa **Consultar acciones**. La pestaña conserva el token en memoria mientras mantienes abierto el detalle. La bandeja distingue preguntas, cambios de alcance y bloqueos. El detalle muestra los SHAs y evidencia, el efecto previsto de cada acción y el recibo. Selecciona la acción ofrecida, escribe el motivo o la respuesta y marca la confirmación antes de enviar.
 
 | Acción | Efecto y comprobación |
 | --- | --- |
@@ -64,4 +94,4 @@ MASF_DASHBOARD_BROWSER=1 MASF_DASHBOARD_EVIDENCE=/tmp/masf-dashboard-evidence \
   python3 -m unittest tests.test_dashboard_browser -v
 ```
 
-Las capturas numeradas cubren cola, etapa activa en móvil, trabajo terminado, error de autenticación, conflicto, respuesta, ruta protegida, checks, reanudación completa, timeout y reparación de CI. La prueba sigue la aceptación y la aplicación mediante el recibo y comprueba que la cronología muestra el avance del mismo trabajo. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
+Las capturas numeradas cubren cola, etapa activa en móvil, trabajo terminado, error de autenticación, conflicto, respuesta, ruta protegida, checks, reanudación completa, timeout, reparación de CI e intervención local sin credenciales. La prueba sigue la aceptación y la aplicación mediante el recibo y comprueba que la cronología muestra el avance del mismo trabajo. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).

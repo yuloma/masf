@@ -1,0 +1,28 @@
+services:
+  observer:
+    command: ["--config", "/etc/masf-installation/${MASF_OBSERVER_CONFIG_NAME:-pilot.toml}", "observe-api",
+              "--port", "${MASF_OBSERVER_PORT:-8765}"]
+    environment:
+      HOME: /tmp
+      GH_TOKEN: "${GH_TOKEN:?Define un GH_TOKEN de lectura para el observador}"
+      GH_NO_UPDATE_NOTIFIER: "1"
+      MASF_JOBS_DIR: "${MASF_JOBS_DIR:?Define MASF_JOBS_DIR}"
+    volumes:
+      - type: bind
+        source: "${MASF_OBSERVER_CONFIG_DIR:?Define MASF_OBSERVER_CONFIG_DIR}"
+        target: /etc/masf-installation
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MASF_STATE_DIR:?Define MASF_STATE_DIR}"
+        target: /var/lib/masf
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MASF_JOBS_DIR:?Define MASF_JOBS_DIR}"
+        target: "${MASF_JOBS_DIR:?Define MASF_JOBS_DIR}"
+        read_only: true
+        bind:
+          create_host_path: false

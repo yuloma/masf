@@ -1,4 +1,4 @@
-"""Authenticated operator decisions on the controller's persisted queue."""
+"""Operator decisions on the controller's persisted queue."""
 
 import fnmatch
 import hashlib
@@ -26,6 +26,8 @@ RESUME_STATES = {"queued", "planning", "building", "checking", "reviewing", "pub
 GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 KEY = re.compile(r"[a-zA-Z0-9_-]{16,128}")
 TIMEOUT = re.compile(r"tiempo agotado \((\d+)s\)")
+LOCAL_ORIGIN = "api_local_unauthenticated"
+LOCAL_OPERATOR = "Operador local"
 
 
 class ActionError(ValueError):
@@ -103,6 +105,11 @@ def recorded_question(db, job):
     plan = public.mapping(job.get("plan"))
     text = public.scalar(public.mapping(plan.get("result")).get("question") or plan.get("question"))
     return {"text": text, "attempt_id": None} if text else None
+
+
+def owns_receipt(receipt, operator, origin):
+    return (receipt["operator"] == operator
+            and (receipt.get("origin") == LOCAL_ORIGIN) == (origin == LOCAL_ORIGIN))
 
 
 class Decisions:
@@ -321,7 +328,7 @@ class Decisions:
                 "resume_state": resume_state(job) if job["state"] in JOB_STATES else None,
                 "candidate_sha": public.scalar(job.get("candidate")),
                 "pending": pending is not None, "actions": [] if pending else list(offers.values()),
-                "pending_receipt": receipt if receipt and receipt["operator"] == self.operator else None,
+                "pending_receipt": receipt if receipt and owns_receipt(receipt, self.operator, self.origin) else None,
                 "base_conflict": public.conflict(conflict),
                 "resolution_ref_prefix": self.resolution_prefix(job, conflict) if conflict else None,
                 "build_timeout": timeout_context,
@@ -342,7 +349,9 @@ class Decisions:
             paths = payload["options"].get("paths")
             if not isinstance(paths, list) or not paths or not all(exact_path(path) for path in paths):
                 raise invalid("Indica una ruta protegida exacta relativa al repositorio.")
-        signature = digest([self.operator, identity, payload])
+        # Keep legacy signatures valid and give local operations their own identity.
+        actor = [self.origin, self.operator] if self.origin == LOCAL_ORIGIN else self.operator
+        signature = digest([actor, identity, payload])
         payload = payload | {"evidence": ci.excerpt(redact(payload["evidence"]), limit=4000)}
         receipt = self.duplicate(db, key, signature)
         if receipt is not None:
@@ -718,12 +727,23 @@ def process_pending(db, cfg, root, *, lookup=None, latest=None):
 class Actions:
     def __init__(self, root, config, token_file):
         self.root, self.config = root, config
-        with token_file.open("rb") as source:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
-                raise ValueError("El archivo de acciones debe ser privado (0600)")
-            credentials = json.loads(source.read(4097))
-        operator, token = credentials["operator"], credentials["token"]
+        self.origin = LOCAL_ORIGIN if token_file is None else "api"
+        self.operator, self.token = LOCAL_OPERATOR, None
+        if token_file is not None:
+            self.read_credentials(token_file)
+
+    def read_credentials(self, token_file):
+        try:
+            with token_file.open("rb") as source:
+                metadata = os.fstat(source.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                    raise PermissionError
+                credentials = json.loads(source.read(4097))
+            operator, token = credentials["operator"], credentials["token"]
+        except PermissionError:
+            raise ValueError("El archivo de acciones debe ser legible y privado (0600)") from None
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise ValueError("No se pudo leer el archivo de credenciales de acciones") from None
         if (not isinstance(operator, str) or not operator.strip()
                 or len(operator) > 100 or public.scalar(operator) != operator
                 or not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{32,256}", token)):
@@ -743,6 +763,8 @@ class Actions:
         if ((origins and origins != ["http://" + host])
                 or fetch_sites not in ([], ["same-origin"], ["none"])):
             raise ActionError(403, "invalid_origin", "Origen de la solicitud inválido")
+        if self.token is None:
+            return
         values = headers.get_all("Authorization") or []
         if len(values) != 1 or not hmac.compare_digest(
             hashlib.sha256(values[0].encode()).digest(), self.authorization
@@ -751,20 +773,25 @@ class Actions:
         if not self.can_intervene:
             raise ActionError(403, "insufficient_permissions", "La credencial carece del permiso de intervención.")
 
+    def decisions(self):
+        return Decisions(self.root, load(self.config), self.operator, self.origin)
+
     def context(self, db, identity):
-        return Decisions(self.root, load(self.config), self.operator, "api").context(db, identity)
+        return self.decisions().context(db, identity)
+
+    def redact(self, value):
+        return value.replace(self.token, "[redacted]") if self.token is not None else value
 
     def submit(self, identity, key, payload):
         with closing(queue.connect(self.root)) as db:
-            return Decisions(self.root, load(self.config), self.operator, "api").submit(
-                db, identity, key, payload, defer=True, redact=lambda value: value.replace(self.token, "[redacted]"))
+            return self.decisions().submit(db, identity, key, payload, defer=True, redact=self.redact)
 
     def receipt(self, db, identity, identifier):
         row = db.execute("SELECT data FROM action_receipts WHERE json_extract(data,'$.id')=?",
                          (identifier,)).fetchone()
         if row:
             data = json.loads(row[0])
-            if data["operator"] == self.operator:
+            if owns_receipt(data, self.operator, self.origin):
                 if (data.get("repo_id"), data.get("number")) == identity:
                     return data
                 if "repo_id" not in data and db.execute(

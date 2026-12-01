@@ -1,0 +1,30 @@
+{
+  "dependencies": {
+    "coverage": "7.18.0",
+    "tree-sitter": "0.27.0",
+    "tree-sitter-language-pack": "1.28.0",
+    "packaging": "26.2"
+  },
+  "tools": {
+    "crapper": {
+      "origin": "https://github.com/unclebob/crapper",
+      "commit": "fdd0c01387e4211c74b23c2cdd11c06d90883838",
+      "package_sha256": "bcc61835af90e3809356072ff0809ee32059ce88d6bf13c0982b18e5a03344b9"
+    },
+    "dryer": {
+      "origin": "https://github.com/unclebob/dryer",
+      "commit": "ad371d460854b937039410d2c3889a4da94a753a",
+      "package_sha256": "35d345337ab5040f4aaadcbe222e98b714213a7dbb83ab1e7a0e6f452a3de7aa"
+    },
+    "mutator": {
+      "origin": "https://github.com/unclebob/mutator",
+      "commit": "264dc965fa79b60942018143e7e323b517635a69",
+      "package_sha256": "ac8fcbe623fed985d4eaa0c2de95b8043baa0a95c6a7c6fc9dbd9ab9a3722b71"
+    }
+  },
+  "parser_cache": "parser-cache",
+  "parser_files": {
+    "tree-sitter-language-pack/v1.28.0/libs/libtree_sitter_python_orchard.so": "6f1e3fffd9c809de4c5d6e181ffbcec184963172885032eb04ae2f3ca0dd166d",
+    "tree-sitter-language-pack/v1.28.0/manifest.json": "4a3dd08e2c47b92036de4d4aee2a5bf990faa9ccbcbfadded6f869b074c524b1"
+  }
+}

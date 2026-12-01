@@ -308,14 +308,20 @@ class ObservationAPI(unittest.TestCase):
                                     evidence=["build-second.json", "first"]),
         )
         queue.record_stage(self.db, self.job, second, boundary="finished")
-        report = {"sha": NEW_HEAD, "passed": True, "commands": [{"code": 0, "argv": ["check", "private-arg"]}]}
         check_path = "a" * 32 + "/checks.json"
+        control_path = "a" * 32 + "/ub-mode.json"
+        report = {"sha": NEW_HEAD, "passed": True, "commands": [{"code": 0, "argv": ["check", "private-arg"]}],
+                  "ub_mode": {"status": "passed", "paths": 1, "artifact": control_path}}
         checks_folder = self.evidence_folder() / ("a" * 32)
         checks_folder.mkdir()
         (checks_folder / "checks.json").write_text(json.dumps(report))
+        (checks_folder / "ub-mode.json").write_text(json.dumps({
+            "scope": {"candidate": NEW_HEAD, "changed": ["app.py"]},
+            "status": "passed", "report": "private-control-detail",
+        }))
         local = self.stage("local", "checks", executor="masf", provider=None, execution_id=None,
                            execution_id_source=None, cli_version=None, status="completed", result=report,
-                           input_sha=NEW_HEAD, explanation=explanation("Check", evidence=[check_path]))
+                           input_sha=NEW_HEAD, explanation=explanation("Check", evidence=[check_path, control_path]))
         queue.record_stage(self.db, self.job, local, boundary="finished")
         question = self.stage("question", "plan", status="needs_input", result={"question": "¿Continuar?"})
         queue.record_stage(self.db, self.job, question, boundary="finished")
@@ -364,7 +370,11 @@ class ObservationAPI(unittest.TestCase):
         artifact = self.get(JOB + "/artifacts/" + ref)["data"]
         self.assertEqual(artifact["content"]["sha"], NEW_HEAD)
         self.assertEqual(artifact["content"]["commands"][0]["code"], 0)
-        self.assertNotIn("private-", json.dumps([artifact, events]))
+        control_ref = local["explanation"]["evidence"][2]["artifact_id"]
+        control = self.get(JOB + "/artifacts/" + control_ref)["data"]
+        self.assertEqual(control["kind"], "ub_mode")
+        self.assertEqual(control["content"]["scope"]["changed"], ["app.py"])
+        self.assertNotIn("private-", json.dumps([artifact, control, events]))
 
         current = json.loads(self.db.execute("SELECT data FROM jobs WHERE number=10").fetchone()["data"])
         protected = ".github/workflows/check.yml"

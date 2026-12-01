@@ -70,6 +70,10 @@ class CommandTimeout(RuntimeError):
     pass
 
 
+class CommandOutputLimit(RuntimeError):
+    pass
+
+
 def command(
     args,
     *,
@@ -81,6 +85,7 @@ def command(
     guard=None,
     on_stdout_line=None,
     pass_fds=(),
+    output_limit=None,
 ):
     deadline = time.monotonic() + timeout
     with ExitStack() as stack:
@@ -103,7 +108,17 @@ def command(
                 error_file = stack.enter_context(
                     tempfile.TemporaryFile(mode="w+", encoding="utf-8")
                 )
+        elif output_limit is not None:
+            output_file = stack.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+            if not combined:
+                error_file = stack.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
         pending = ""
+
+        def verify_output_size():
+            if output_limit is not None and any(
+                os.fstat(stream.fileno()).st_size > output_limit for stream in (output_file, error_file) if stream
+            ):
+                raise CommandOutputLimit(f"{args[0]}: salida superior al presupuesto de {output_limit} bytes")
 
         def drain(final=False):
             nonlocal pending
@@ -140,12 +155,14 @@ def command(
             while True:
                 if guard:
                     guard()
+                verify_output_size()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise CommandTimeout(f"{args[0]}: tiempo agotado ({timeout}s)")
                 try:
-                    if on_stdout_line:
-                        proc.wait(timeout=min(1, remaining))
+                    if output_file:
+                        proc.wait(timeout=min(0.1 if output_limit is not None else 1, remaining))
+                        verify_output_size()
                         drain(final=True)
                         output_file.seek(0)
                         stdout = output_file.read()

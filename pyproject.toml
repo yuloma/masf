@@ -16,4 +16,4 @@ masf = "masf.cli:main"
 packages = ["masf"]
 
 [tool.setuptools.package-data]
-masf = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js"]
+masf = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "ub_mode/*.md", "ub_mode/LICENSE", "ub_mode/manifest.json"]

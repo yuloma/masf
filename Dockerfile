@@ -11,4 +11,5 @@ WORKDIR /opt/masf
 COPY pyproject.toml .
 COPY masf masf
 RUN python3 -m venv --system-site-packages /opt/venv && /opt/venv/bin/pip install --no-build-isolation . && ln -s /opt/venv/bin/masf /usr/local/bin/masf
+RUN cd / && /opt/venv/bin/python -c 'from masf.ub_mode import load; load()'
 ENTRYPOINT ["masf"]

@@ -9,12 +9,13 @@ import os
 import sqlite3
 import sys
 import threading
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import ci, integration, network_pool, recovery
+from . import checks, ci, integration, network_pool, recovery, ub_checks, ub_mode
 from .actions import ActionError, Decisions, process_pending, recorded_question
 from .config import ConfigError, load, xdg
 from .evidence import UNKNOWN_PROVENANCE, historical_role, provenance
@@ -44,7 +45,9 @@ RUNNABLE = ("queued", "planning", "building", "checking", "reviewing", "publishi
             integration.STATE)
 
 
-def doctor(cfg, offline):
+def doctor(cfg, offline, config):
+    bundle = ub_mode.load()
+    print(f"ub-mode {bundle.identity['commit']} SHA-256 {bundle.identity['sha256']}")
     for name, provider in cfg["providers"].items():
         print(name, "habilitado" if provider["enabled"] else "deshabilitado")
     policy = cfg.get("docker", {}).get("network_pool")
@@ -98,6 +101,23 @@ def doctor(cfg, offline):
                 if observed
                 else "push y creación de PR pendientes de prueba",
             )
+            if repo.get("ub_mode"):
+                jobs = Path(os.environ.get("MASF_JOBS_DIR") or xdg("DATA", ".local/share") / "jobs")
+                jobs.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="doctor-", dir=jobs) as directory:
+                    root = Path(directory)
+                    root.chmod(0o755)
+                    workspace = root / "workspace"
+                    workspace.mkdir()
+                    result = checks.verify(
+                        repo, config, workspace, None, root / "evidence", uuid.uuid4().hex,
+                        cfg["service"]["step_timeout_seconds"],
+                        policy=policy, reservations=reservations,
+                        quality=(ub_checks.empty_scope(), True), diagnostic=True,
+                    )
+                    if not result["passed"]:
+                        raise RuntimeError(f"{repo['slug']}: {result.get('ub_mode')}")
+                    print(repo["slug"], "herramientas ub-mode disponibles")
             for name in sorted(set(repo["routing"].values())):
                 print(
                     command(
@@ -656,7 +676,7 @@ def main():
         cfg = load(config)
         if args.cmd == "doctor":
             try:
-                doctor(cfg, args.offline)
+                doctor(cfg, args.offline, config)
             except RuntimeError as exc:
                 failure = None if isinstance(exc, network_pool.NetworkFailure) else network_pool.docker_failure(exc)
                 if failure:

@@ -547,7 +547,8 @@ function checkReport(report) {
   return [
     node("h3", "Resultado de checks locales"),
     fields([["SHA", sha(report.sha)], ["Correcto", report.passed], ["Tipo de fallo", report.failure_kind],
-      ["Perfil", report.profile_sha256], ["Servicio", report.service]]),
+      ["Perfil", report.profile_sha256], ["Servicio", report.service],
+      ["Controles ub-mode", report.ub_mode?.status], ["Rutas evaluadas", report.ub_mode?.paths]]),
     report.commands?.length ? node("ol", report.commands.map(command =>
       node("li", "Código " + value(command.code) + " · Duración " + value(command.seconds) + " s"))) : null,
   ];
@@ -581,6 +582,10 @@ function attemptCard(stage, job, previous) {
       ["SHA candidato", sha(stage.candidate_sha)], ["Plazo asignado (s)", stage.configured_timeout_seconds],
       ...(stage.error_type === "CommandTimeout" ? [["Plazo agotado (s)", stage.timeout_seconds]] : []),
       ["CI de origen", sha(stage.ci_origin?.sha)], ["CI resultante", sha(stage.ci_result?.sha)]]),
+    stage.ub_mode ? fields([["Revisión de ub-mode", stage.ub_mode.identity?.commit],
+      ["Entrega de ub-mode", stage.ub_mode.delivery?.status],
+      ["Transporte de ub-mode", stage.ub_mode.delivery?.transport],
+      ["Activación declarada de ub-mode", stage.role === "build" ? stage.ub_mode.declared : null]]) : null,
     attemptChanges(stage, previous),
     ["checks", "publish"].includes(stage.role) ? fields([["Comandos registrados",
       (stage.operations?.length ? stage.operations : stage.executables)?.join(", ")]]) : null,

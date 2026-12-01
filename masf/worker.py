@@ -3,13 +3,14 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 
-from . import checks, ci, integration, providers
+from . import checks, ci, integration, providers, ub_checks, ub_mode
 from .evidence import agent_explanation, digest, explanation, model, provenance, timestamp, usage, write_artifact
 from .network_pool import NetworkFailure, Reservations
 from .queue import api, interrupt_stages, latest, lease_active, record_stage, require_lease, retry_delay, save, stage_attempts
@@ -99,7 +100,7 @@ class Worker:
 
     @contextmanager
     def stage(self, role, sha, *, provider=None, commands=(), evidence_files=(), settings=None,
-              registry=None):
+              registry=None, policy=None):
         job = self.job
         settings = self.cfg if settings is None else settings
         prior = stage_attempts(self.db, job, role=role) if self.db is not None else []
@@ -110,9 +111,13 @@ class Worker:
         if role in {"build", "review"}:
             refs.append(job.get("plan_attempt"))
         if role in {"review", "build"}:
-            refs.append((job.get("checks") or {}).get("stage_attempt"))
+            prior_checks = job.get("checks") or {}
+            refs.append(prior_checks.get("stage_attempt"))
+            refs.append((prior_checks.get("ub_mode") or {}).get("artifact"))
         if role == "build":
             refs.append((job.get("review") or {}).get("stage_attempt"))
+        if role == "checks" and sha == job.get("candidate"):
+            refs.append((job.get("build") or {}).get("stage_attempt"))
         repair = job.get("ci_repair") or {}
         record = {
             "version": 1, "id": ident, "repo_id": job["repo_id"], "number": job["number"],
@@ -141,6 +146,9 @@ class Worker:
                          if repair.get("key") and repair.get("sha") else None,
             "conflict_origin": job.get("pr_conflict"),
         }
+        if policy:
+            record["provenance"]["ub_mode"] = policy
+            record["ub_mode"] = {"identity": policy, "delivery": None, "declaration": None}
         start = time.monotonic()
         record_stage(self.db, job, record, boundary="started")
         prior_stage = job.get("_stage")
@@ -178,19 +186,34 @@ class Worker:
     def git_init(self):
         command(["git", "init", "--bare", str(self.store)])
 
+    def registry_entry(self):
+        return next((item for item in self.cfg.get("repositories", [])
+                     if item["slug"] == self.job["slug"]), self.job["repo"])
+
     def test(self, sha, *, registry=None):
         repo = self.job["repo"]
-        current = next((item for item in self.cfg.get("repositories", [])
-                        if item["slug"] == self.job["slug"]), {})
+        current = self.registry_entry()
         # Reuse private argv values from the registry only when the saved command still matches.
         repo = registry if registry is not None else repo | {
             key: current[key] for key in ("setup", "checks")
             if key in current and filtered(current[key]) == repo[key]
         }
+        if registry is None:
+            # A validated registry edit is the operator's way to restore unavailable controls.
+            repo = repo | {"ub_mode": current.get("ub_mode", {})}
         folder = self.evidence / uuid.uuid4().hex
         artifact = str(folder.relative_to(self.evidence) / "checks.json")
+        policy = self.job.get("ub_mode_policy")
+        quality = None
+        if sha == self.job.get("candidate"):
+            policy = self.build_policy().identity
+            build = self.job.get("build") or {}
+            scope = ub_checks.scope(self.git, self.job["base"], build.get("sha"), sha, repo.get("ub_mode", {}))
+            quality = (scope, False)
+        elif repo.get("ub_mode") and sha != self.job.get("candidate"):
+            quality = (ub_checks.empty_scope(sha), True)
         with self.stage("checks", sha, commands=repo["setup"] + repo["checks"],
-                        evidence_files=[artifact], registry=registry) as stage:
+                        evidence_files=[artifact], registry=repo, policy=policy) as stage:
             workspace = self.checkout(sha)
             # Compose services can have a different numeric UID.
             workspace.chmod(0o755)
@@ -200,17 +223,32 @@ class Worker:
                 policy=self.cfg.get("docker", {}).get("network_pool"),
                 reservations=self.network_reservations, job=self.network_job, attempt=self.job.get("attempt"),
                 verification=stage["id"],
+                **({"quality": quality, "discard_workspace": True} if quality is not None else {}),
             )
             stage["result"] = report
             if not report["passed"]:
                 stage.update(status="failed", error=report.get("failure_kind") or "checks_failed")
+            controls = report.get("ub_mode")
             summary = "Checks correctos" if report["passed"] else "Fallaron los checks"
+            criteria = ["Códigos de salida de los comandos configurados"]
+            if controls:
+                criteria.append("Resultado del control ub-mode para el ámbito comprobado")
+                stage["explanation"]["evidence"].append(controls["artifact"])
+                if "toolchain" in controls:
+                    stage["provenance"]["ub_mode_toolchain"] = controls["toolchain"]
             stage["explanation"] = explanation(
-                summary, decisions=[summary], criteria=["Códigos de salida de los comandos configurados"],
+                summary, decisions=[summary], criteria=criteria,
                 evidence=stage["explanation"]["evidence"], reason=stage["error"],
             )
             report["stage_attempt"] = stage["id"]
         return filtered(report)
+
+    def build_policy(self):
+        job = self.job
+        bundle = ub_mode.load(job.get("ub_mode_policy"))
+        if "ub_mode_policy" not in job:
+            self.update(job["state"], ub_mode_policy=bundle.identity)
+        return bundle
 
     def role(self, role, sha, folder, *, registry=None, configuration=None, **inputs):
         job = self.job
@@ -221,7 +259,10 @@ class Worker:
         timeout = (job.get("stage_timeouts") or {}).get(role)
         if timeout is not None:
             settings = settings | {"service": settings["service"] | {"step_timeout_seconds": timeout}}
-        with self.stage(role, sha, provider=provider, settings=settings, registry=registry) as stage:
+        bundle = self.build_policy() if role == "build" else ub_mode.load(job.get("ub_mode_policy"))
+        execution_job = execution_job | {"_ub_bundle": bundle}
+        with self.stage(role, sha, provider=provider, settings=settings, registry=registry,
+                        policy=bundle.identity) as stage:
             criteria = inputs.get("criteria", (inputs.get("plan") or {}).get("criteria", []))
             stage["explanation"]["criteria"] = criteria
             activity_file = self.evidence / f"{role}-{stage['id']}.activity.jsonl"
@@ -232,6 +273,10 @@ class Worker:
                 nonlocal last_activity_log
                 if event.get("event") == "cli_version":
                     stage["cli_version"] = event["version"]
+                if event.get("event") == "ub_mode_delivery":
+                    stage["ub_mode"]["delivery"] = {
+                        "transport": event["transport"], "status": event["status"],
+                    }
                 for key in ("model", "execution_id", "execution_id_source"):
                     if key in event:
                         stage[key] = event[key]
@@ -244,7 +289,7 @@ class Worker:
                 new_file = activity_file.name not in stage["explanation"]["evidence"]
                 if new_file:
                     stage["explanation"]["evidence"].append(activity_file.name)
-                if new_file or event.get("event") in {"cli_version", "provider_metadata"}:
+                if new_file or event.get("event") in {"cli_version", "provider_metadata", "ub_mode_delivery"}:
                     record_stage(self.db, job, stage)
                 now = time.monotonic()
                 if (event.get("event") == "cli_version" or now - last_activity_log >= 15
@@ -264,6 +309,13 @@ class Worker:
                     dict(title=job["title"], body=job["body"], sha=sha, **inputs),
                     self.owner, guard=self.guard, on_activity=activity,
                 )
+                if role == "build":
+                    try:
+                        if (stage["ub_mode"]["delivery"] or {}).get("status") != "transport_completed":
+                            raise ValueError("ub-mode: falta constancia del transporte")
+                        stage["ub_mode"]["declaration"] = ub_mode.declaration(result["result"].get("ub_mode"))
+                    except ValueError as exc:
+                        raise RecoverableFailure(str(exc)) from exc
             except Exception as exc:
                 if role == "build" and job["state"] == "building" and not isinstance(exc, TaskStopped):
                     checkpoint = dict(job.get("build_workspace") or {})
@@ -286,7 +338,7 @@ class Worker:
                 role, result["result"], stage["explanation"]["evidence"], {"criteria": criteria},
             )
             result.update(sha=sha, attempt=job.get("attempt"), stage_attempt=stage["id"],
-                          evidence_file=stage["evidence_file"])
+                          evidence_file=stage["evidence_file"], ub_mode=stage["ub_mode"])
         return filtered(result)
 
     def admission(self):
@@ -311,6 +363,10 @@ class Worker:
             stop, workspace = json.loads(file.read_text())
             command(stop, env=docker_env() | {"MASF_WORKSPACE": workspace})
             checks.remove_profiles(stop, Path(workspace))
+            report = file.with_name("checks.json")
+            if (report.is_file() and json.loads(report.read_text()).get("discard_workspace")
+                    and Path(workspace).exists()):
+                shutil.rmtree(saved_workspace(self.root, workspace))
             file.unlink()
 
     def merge_tree(self, base, candidate):
@@ -499,7 +555,10 @@ class Worker:
         self.git("fetch", "--no-tags", self.url, j["base"])
         if j.get("pr_number"):
             self.git("fetch", "--no-tags", self.url, ci.expected_head(j))
-        if j.get("base_checked") != j["base"]:
+        configured_controls = self.registry_entry().get("ub_mode")
+        controls_digest = digest(filtered(configured_controls)) if configured_controls else None
+        if (j.get("base_checked") != j["base"]
+                or controls_digest is not None and j.get("base_controls") != controls_digest):
             report = self.test(j["base"])
             if not report["passed"]:
                 if report.get("retryable"):
@@ -507,9 +566,10 @@ class Worker:
                         "Infraestructura temporal al comprobar la base"
                     )
                 commands = report.get("commands")
-                detail = f": {commands[-1]}" if commands else ""
+                detail = f": {report.get('ub_mode') or commands[-1]}" if commands or report.get("ub_mode") else ""
                 raise RuntimeError("Fallan los checks de la base" + detail)
-            self.update(j["state"] if j.get("plan") else "planning", base_checked=j["base"])
+            self.update(j["state"] if j.get("plan") else "planning", base_checked=j["base"],
+                        base_controls=controls_digest)
         if not j.get("plan"):
             planning = self.role("plan", j["base"], self.checkout(j["base"]))
             result = planning["result"]
@@ -528,6 +588,7 @@ class Worker:
                         return
                 elif j.get("pr_number") and not self.pr_head():
                     return
+                policy = self.build_policy().identity
                 recovery = j.get("build_recovery") or {}
                 checkpoint = j.get("build_workspace") or {}
                 operator_resume = checkpoint.get("operator_resume")
@@ -550,15 +611,16 @@ class Worker:
                     self.update("building", recoveries=history, build_recovery=recovery)
                 normal_rounds = j["rounds"] - j.get("recovery_builds", 0)
                 counts = ci.limits(j, self.cfg)
-                if (
-                    not recovery
-                    and not operator_resume
-                    and not j.get("pr_number")
-                    and normal_rounds >= counts["build_limit"]
-                ):
-                    raise RuntimeError("Rondas de construcción agotadas")
                 start = candidate or j["base"]
                 plan_digest = digest(j.get("plan"))
+                context_digest = digest({
+                    "input": start, "base": j["base"], "plan": plan_digest,
+                    "issue": j["fingerprint"], "feedback": j.get("feedback"),
+                    "operator_feedback": j.get("operator_feedback"),
+                    "provider": j["repo"]["routing"]["build"],
+                    "recovery": {key: value for key, value in recovery.items() if key != "started"},
+                    "policy": policy,
+                })
                 reused = (
                     checkpoint.get("input_sha") == start
                     and checkpoint.get("fingerprint") == j["fingerprint"]
@@ -566,9 +628,15 @@ class Worker:
                 )
                 if operator_resume and not reused:
                     raise RuntimeError("La copia autorizada ya no coincide con el plan o el SHA de entrada")
-                same_round = bool(
-                    (j.get("pr_number") or operator_resume) and reused and checkpoint.get("round")
+                saved_result = checkpoint.get("result") or {}
+                evidence = saved_result.get("ub_mode") or {}
+                can_replay = (
+                    reused and checkpoint.get("context_digest") == context_digest
+                    and saved_result.get("sha") == start
+                    and ub_mode.confirmed_attempt(evidence, policy)
                 )
+                same_round = bool(reused and checkpoint.get("round")
+                                  and (j.get("pr_number") or operator_resume or saved_result))
                 if not recovery and not same_round and normal_rounds >= counts["build_limit"]:
                     if j.get("pr_number"):
                         self.update("needs_input", retry="building", ci_intervention=True,
@@ -585,10 +653,11 @@ class Worker:
                     "input_sha": start,
                     "fingerprint": j["fingerprint"],
                     "plan_digest": plan_digest,
+                    "context_digest": context_digest,
                     "error": checkpoint.get("error") if reused else None,
                     "round": checkpoint["round"] if operator_resume and same_round
                              else j["rounds"] if same_round else j["rounds"] + 1,
-                    **({"result": checkpoint["result"]} if same_round and "result" in checkpoint else {}),
+                    **({"result": saved_result} if can_replay else {}),
                 }
                 if not same_round:
                     fields = {}
@@ -610,9 +679,8 @@ class Worker:
                         recovery={"workspace_reused": reused,
                                   "previous_error": checkpoint.get("error"), **recovery},
                     )
-                    if j.get("pr_number"):
-                        checkpoint["result"] = build
-                        self.update("building", build_workspace=checkpoint)
+                    checkpoint["result"] = build
+                    self.update("building", build_workspace=checkpoint)
                 if j.get("pr_number") and (not self.admission() or not self.pr_head()):
                     return
                 self.git("read-tree", start)
@@ -673,7 +741,11 @@ class Worker:
             if protected:
                 raise ProtectedPaths(protected)
             report = j.get("checks", {})
-            if report.get("sha") != candidate or not report.get("passed"):
+            expected_controls = digest(filtered(configured_controls or {}))
+            prior_controls = report.get("ub_mode") or {}
+            controls_changed = (prior_controls.get("configuration") != expected_controls
+                                or prior_controls.get("status") not in {"passed", "not_applicable"})
+            if report.get("sha") != candidate or not report.get("passed") or controls_changed:
                 report = self.test(candidate)
                 if not report["passed"]:
                     if report.get("failure_kind") == "infrastructure":
@@ -693,14 +765,16 @@ class Worker:
                             raise RecoverableFailure(
                                 "Infraestructura temporal en checks"
                             )
+                        controls = report.get("ub_mode") or {}
+                        detail = ": " + controls["reason"] if controls.get("reason") else ""
                         raise RuntimeError(
-                            "Fallo de infraestructura en checks, reanudar tras corregirlo"
+                            "Fallo de infraestructura en checks, reanudar tras corregirlo" + detail
                         )
                     self.update("building", feedback=report, checks=report)
                     if conflict:
                         self.retry_resolution(candidate, "Fallaron los checks de la resolución")
                     continue
-                self.update("reviewing", checks=report)
+                self.update("reviewing", checks=report, **({"review": {}} if controls_changed else {}))
             repair = j.get("ci_repair") or {}
             if candidate == ci.expected_head(j) and repair and all(
                 item["kind"] == "infrastructure" for item in repair["diagnostics"]
@@ -1001,6 +1075,20 @@ class Worker:
                 "- " + " ".join(c["argv"]) + " (0)" for c in j["checks"]["commands"]
             )
             body = f"{marker}\nCloses #{j['number']}\n\n{criteria}\n\nChecks sobre {sha}\n\n{summary}\n\nRevisión ({j['review']['provider']}): {j['review']['result']['summary']}"
+            evidence = (j.get("build") or {}).get("ub_mode")
+            controls = j["checks"].get("ub_mode")
+            if evidence or controls:
+                delivery = (evidence or {}).get("delivery") or {}
+                declared = bool((evidence or {}).get("declaration"))
+                attempt = (j.get("build") or {}).get("stage_attempt")
+                body += (
+                    f"\n\n### ub-mode\n\n"
+                    f"- Entrega del controlador: {delivery.get('status', 'sin evidencia')}.\n"
+                    f"- Activación declarada: {'sí' if declared else 'sin evidencia'}.\n"
+                    f"- Controles observados: {(controls or {}).get('status', 'sin evidencia')} "
+                    f"en [el SHA comprobado](https://github.com/{j['slug']}/commit/{sha}).\n"
+                    f"- Evidencia local: intento `{attempt}`, informe `{(controls or {}).get('artifact')}`.\n"
+                )
             payload = dict(
                 title=j["title"],
                 body=clean(body),

@@ -144,8 +144,8 @@ class RecoveryHarness(unittest.TestCase):
         self.git("init", "-b", "main")
         (self.source / "check.sh").write_text(
             "set -eu\n"
-            "if [ -f greeting ]; then\n"
-            "    test \"$(cat greeting)\" = Hello\n"
+            "if [ -f greeting.txt ]; then\n"
+            "    test \"$(cat greeting.txt)\" = Hello\n"
             "    if [ \"${1:-}\" = block ]; then\n"
             "        touch check-ready\n"
             "        timeout 90 sh -c 'until [ -f check-release ]; do sleep 0.1; done'\n"

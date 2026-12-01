@@ -1,0 +1,17 @@
+{
+  "origin": "https://github.com/unclebob/ub-mode",
+  "commit": "3da62bf3fcfd2034de41f30d920d2739e566171f",
+  "source_proof": {
+    "commit": "dHJlZSA4MWViYmYxYmQ1ZDQxY2Q0OTg0ZGRhNTg3MDMzMWM2MjI3Mzk0OWUwCnBhcmVudCA1N2E4YmRkMjhlNDVlZDQxOTAwYWNlMGJhZmEyZmY3NmRkOWVkNzBmCmF1dGhvciBSb2JlcnQgQy4gTWFydGluIDx1bmNsZWJvYkBjbGVhbmNvZGVyLmNvbT4gMTc5MzYzMjEwOSAtMDYwMApjb21taXR0ZXIgUm9iZXJ0IEMuIE1hcnRpbiA8dW5jbGVib2JAY2xlYW5jb2Rlci5jb20+IDE3OTM2MzIxMDkgLTA2MDAKCkFkZCBNSVQgbGljZW5zZQo=",
+    "tree": "MTAwNjQ0IExJQ0VOU0UAKN2LXWMRyhqqcSdgQ8Dpddyel2YxMDA2NDQgUkVBRE1FLm1kAMVBZPtaIaD5F+CB/VTJWdTSNeoBMTAwNjQ0IFNLSUxMLm1kAJrJQLI7Ydd+jlGSch17YGY1f4ks"
+  },
+  "sha256": {
+    "SKILL.md": "4120873db2e3681ea9b7de4d7105fc9d3406657c9ada91ce77b9b3c4962f3202",
+    "README.md": "1c8e56902f538453bb79674193e632bb1076624bcde0a00516d97410a18a6bd9",
+    "LICENSE": "cf496364b10d049ba2b04ac4c04f29ab1a34b54be96209cb32666fac9eba6bf3"
+  },
+  "adaptation": {
+    "version": 1,
+    "sha256": "c42740cc659fff4558902b51a3e31d4e9ed11db6ea229af5d4ea03880da155e3"
+  }
+}

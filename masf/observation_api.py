@@ -29,6 +29,7 @@ SHA = re.compile(r"[0-9a-fA-F]{4,64}")
 SLUG = re.compile(r"[\w.-]+/[\w.-]+")
 STAGE_FILE = re.compile(r"(?:plan|build|review|merge_review|checks|publish)-[A-Za-z0-9_-]+\.json")
 CHECK_FILE = re.compile(r"[0-9a-f]{32}/checks\.json")
+CONTROL_FILE = re.compile(r"[0-9a-f]{32}/ub-mode\.json")
 STATE = re.compile(r"[a-z_]{1,40}")
 DASHBOARD_ASSETS = {
     "/dashboard/": ("index.html", "text/html"),
@@ -159,6 +160,9 @@ def artifact_kind(record, path):
         return "activity"
     if role == "checks" and CHECK_FILE.fullmatch(path):
         return "checks"
+    if role == "checks" and CONTROL_FILE.fullmatch(path):
+        if path == public.mapping(public.mapping(record.get("result")).get("ub_mode")).get("artifact"):
+            return "ub_mode"
     return None
 
 
@@ -271,6 +275,10 @@ class Stages:
             if not value or value.get("sha") != record.get("input_sha"):
                 raise missing()
             result = public.check_report(value)
+        elif kind == "ub_mode":
+            if not value or public.mapping(value.get("scope")).get("candidate") != record.get("input_sha"):
+                raise missing()
+            result = public.control_report(value)
         else:
             if record.get("historical"):
                 if value.get("id") is not None or (

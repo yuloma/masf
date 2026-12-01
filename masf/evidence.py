@@ -33,7 +33,7 @@ def digest(value):
 def revisions():
     sources = {path.name: path.read_text() for path in Path(__file__).parent.glob("*.py")}
     policy = ("actions.py", "checks.py", "ci.py", "cli.py", "config.py", "github_ci.py", "integration.py", "observe.py",
-              "providers.py", "queue.py", "recovery.py", "worker.py")
+              "providers.py", "queue.py", "recovery.py", "ub_checks.py", "ub_mode.py", "worker.py")
     return {"engine": "sha256:" + digest(sources),
             "policy": "sha256:" + digest({name: sources[name] for name in policy})}
 

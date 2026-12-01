@@ -202,3 +202,33 @@ Los timeouts, salidas de proveedor inválidas o incompletas y errores reconocido
 Una construcción interrumpida reutiliza su copia del mismo SHA y alcance. Su continuación cuenta como intento adicional de recuperación y conserva la cuenta total de construcciones. Una revisión interrumpida conserva candidato y checks válidos y repite únicamente la revisión. La publicación conserva su protocolo de reconciliación para recuperar el PR único tras una respuesta perdida.
 
 Una pregunta o cambio de alcance, una ruta protegida, acceso denegado o presupuesto agotado requieren al operador. La recuperación automática no concede permisos ni modifica las credenciales o el límite de tiempo. Los errores desconocidos se conservan con su causa para su diagnóstico.
+
+## Entorno de comprobación de ub-mode
+
+La imagen del controlador copia los recursos del paquete y los valida desde la
+instalación del entorno virtual. El controlador los lee y los entrega por stdin
+a Codex y Claude Code. Para Cursor escribe el encargo completo en un archivo de
+solo lectura del directorio del trabajo, visible al daemon mediante la misma
+ruta absoluta de `MASF_JOBS_DIR`. El checkout de plan y review es de solo lectura.
+Las CLIs que reciben ub-mode arrancan desde `/tmp`. Claude Code recibe además
+`--add-dir /workspace`: build conserva `acceptEdits` y plan y review conservan
+`plan`, con los permisos de montaje correspondientes a cada rol.
+
+Prepara el adaptador de controles en una imagen aprobada antes de admitir trabajos.
+Con un runner individual se ejecuta con red `none`. En Compose usa una imagen
+preparada para el servicio configurado y monta la copia en `/workspace`. Los
+controles se ejecutan desde ese directorio por `exec -T`, con la red y los
+servicios aprobados del perfil. Se aplica el límite de procesos al runner o al
+servicio. La receta de `tools/ub-mode/Dockerfile` añade y valida el adaptador
+sobre una imagen bootstrap local. Los contenedores de checks reciben la copia
+de código y los recursos del perfil. El adaptador usa copias privadas bajo
+`/tmp` para el baseline, la cobertura y cada mutante. El controlador guarda
+los informes recibidos por stdout en el directorio privado de evidencia. Ante
+una interrupción, la limpieza del runner o servicio retira las copias efímeras
+junto al contenedor.
+
+El fixture Python de aceptación usa una imagen ya presente en el Engine. Su
+servicio Compose usa una red interna y el mismo contrato de asignación de redes
+que el smoke. Configura el pool mediante `MASF_TEST_NETWORK_CONFIG` cuando
+corresponda.
+[Comando y condiciones de aceptación](implementacion.md#adaptador-de-controles-de-ub-mode).

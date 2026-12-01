@@ -3,6 +3,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from masf import cli, ub_mode
+from masf.config import load
+from tests.fixtures.ub_mode import TEST_COMMIT, write_bundle
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,13 +45,19 @@ class OfflineDoctor(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "config.toml"
+        self.bundle = write_bundle(self.root / "ub-mode")
 
     def doctor(self, path):
         return subprocess.run(
-            [sys.executable, "-m", "masf.cli", "--config", str(path), "doctor", "--offline"],
+            [sys.executable, "-c",
+             "import os; from pathlib import Path; from masf import cli, ub_mode; "
+             "from tests.fixtures.ub_mode import TEST_COMMIT; ub_mode.COMMIT = TEST_COMMIT; "
+             "ub_mode.RESOURCE = Path(os.environ['TEST_UB_MODE']); raise SystemExit(cli.main())",
+             "--config", str(path), "doctor", "--offline"],
             cwd=ROOT,
             env={
                 "PATH": str(self.root),
+                "TEST_UB_MODE": str(self.bundle),
                 "PYTHONUTF8": "1",
                 "XDG_CONFIG_HOME": str(self.root),
             },
@@ -99,6 +110,31 @@ integration = ["integration"]
         self.assertFalse(load(self.config)["repositories"][0]["merge_policy"]["enabled"])
         self.assert_invalid(routed + policy.replace('integration = ["integration"]\n', ""),
                             REPO + ".merge_policy.proof_checks.integration", "la clase elevated exige integración")
+
+    def test_ub_mode_config_and_online_diagnostic(self):
+        config = "".join(CONFIG.values()) + """[repositories.ub_mode]
+command = ["/opt/masf-tools/ub-mode-check"]
+test_command = ["true"]
+"""
+        self.config.write_text(config)
+        self.assertEqual(self.doctor(self.config).returncode, 0)
+        cfg = load(self.config)
+        self.assertEqual(cfg["repositories"][0]["ub_mode"]["max_mutation_sites"], 500)
+        self.assert_invalid(config + "max_mutation_sites = 0\n", REPO + ".ub_mode.max_mutation_sites",
+                            "se requiere un entero entre 1 y 20000")
+        self.config.write_text(config)
+        with (patch.object(ub_mode, "RESOURCE", self.bundle),
+              patch.object(ub_mode, "COMMIT", TEST_COMMIT),
+              patch.object(cli, "command", return_value="fixture CLI"),
+              patch.object(cli, "api", return_value=[]) as github,
+              patch.dict("os.environ", {"MASF_JOBS_DIR": str(self.root / "jobs")}),
+              patch.object(cli, "xdg", return_value=self.root / "state"),
+              patch.object(cli.checks, "verify", return_value={"passed": True}) as verify,
+              patch.object(sys, "stdout")):
+            cli.doctor(cfg, False, self.config)
+        github.assert_called_once_with(f"repos/{SLUG}/issues?per_page=1")
+        self.assertTrue(verify.call_args.kwargs["diagnostic"])
+        self.assertTrue(verify.call_args.kwargs["quality"][1])
 
     def test_required_sections_missing_or_wrong_type(self):
         for section in ("service", "runner", "providers", "routing", "repositories"):

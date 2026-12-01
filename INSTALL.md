@@ -47,3 +47,28 @@ Una vez preparada la instalación Compose, también puedes usar `make start`, `m
 - Sigue `status` hasta `pr_open`. Si el trabajo se bloquea, consulta la causa, corrígela y reanuda la misma issue con `resume OWNER/REPO#N`. Contrasta en GitHub el destino, la issue enlazada, el estado de borrador y el SHA del PR con el SHA de los checks y de la revisión. Revisa que el diff cumpla el criterio de la issue. La decisión de fusionar corresponde al operador.
 - En una instalación nueva, recrea el controlador en reposo conservando su estado o reinicia su servicio nativo. Tras el siguiente sondeo, verifica que sigue activo, que `status` conserva el mismo trabajo y que continúa habiendo un único PR para esa issue. Al repetir el prompt, si el servicio sigue activo con la misma revisión, perfil y asignación de proveedores, contrasta la evidencia guardada antes de lanzar otra tarea.
 - Entrega la revisión instalada, el modo de despliegue, dónde editar la lista de repositorios, los comandos exactos para consultar estado y logs, los enlaces a la issue y al PR, el SHA y los proveedores y checks observados. Deja el servicio en marcha. Si una dependencia externa impide la prueba, completa lo que puedas verificar y comunica el bloqueo concreto y cómo reanudar con la misma instalación. Reserva el resultado **operativa** para una prueba real completada en el host del operador.
+
+## Verificar ub-mode antes de habilitar un repositorio
+
+El controlador necesita el paquete verificado de ub-mode. El checkout de
+distribución debe incluir `masf/ub_mode/SKILL.md`, `README.md`, `LICENSE`,
+`manifest.json` y la adaptación de MASF. Si preparas un checkout de desarrollo que
+carece de los originales, ejecuta `python3 scripts/prepare-ub-mode.py /ruta/al/clon-local`
+con los objetos Git de la revisión fijada ya disponibles. El script valida los
+objetos sin red. Ejecuta `masf doctor --offline` desde el paquete instalado antes
+de desplegarlo. Conserva el paquete anterior mientras existan trabajos
+reanudables que requieran su revisión. Si uno queda bloqueado por identidad
+incompatible, restaura esa versión y usa `resume`.
+
+El registro anterior sigue siendo válido. Para cambios de código, añade
+`[repositories.ub_mode]` a cada repositorio con una imagen aprobada que incluya
+el adaptador y sus herramientas fijadas. El ejemplo de configuración muestra la
+ruta de instalación elegida por el operador y el comando de pruebas. Con el
+perfil omitido aún se activa la skill. Si el candidato cambia código cubierto
+por el ámbito por defecto, se bloquea ante la falta del adaptador. Ejecuta
+`masf doctor` para probar la disponibilidad del entorno configurado antes de
+admitir trabajos. El CI y los comandos de checks del repositorio conservan su
+función. Para Python, prepara la imagen con la receta local de `tools/ub-mode`
+y ejecuta el fixture del adaptador en runner y Compose antes de habilitar el
+repositorio.
+[Contrato del adaptador de controles](docs/implementacion.md#adaptador-de-controles-de-ub-mode).

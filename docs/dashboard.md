@@ -65,3 +65,12 @@ MASF_DASHBOARD_BROWSER=1 MASF_DASHBOARD_EVIDENCE=/tmp/masf-dashboard-evidence \
 ```
 
 Las capturas numeradas cubren cola, etapa activa en móvil, trabajo terminado, error de autenticación, conflicto, respuesta, ruta protegida, checks, reanudación completa, timeout y reparación de CI. La prueba sigue la aceptación y la aplicación mediante el recibo y comprueba que la cronología muestra el avance del mismo trabajo. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
+
+## Instrucciones y comprobaciones del proyecto
+
+La evidencia distingue la entrega de ub-mode y la declaración de activación del
+agente de los checks locales de la aplicación. Estos checks muestran los
+resultados de los comandos configurados por el proyecto. La skill no añade
+controles ni umbrales por lenguaje. Los informes de controles centrales de
+versiones anteriores se mantienen como evidencia histórica; no se atribuyen a
+los checks actuales.

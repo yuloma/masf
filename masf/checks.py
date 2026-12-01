@@ -14,8 +14,6 @@ from .network_pool import (
     subnets, sync_directory, write_json,
 )
 from .system import CommandTimeout, TaskStopped, clean, command, docker_env, filtered
-from . import ub_checks
-from .evidence import digest, write_artifact
 from .recovery import retryable
 
 
@@ -93,7 +91,7 @@ def remove_profiles(stop, workspace):
 
 def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None,
            policy=None, reservations=None, job=None, attempt=None, verification=None,
-           quality=None, diagnostic=False, discard_workspace=False):
+           discard_workspace=False):
     deadline = time.monotonic() + timeout
     folder.mkdir()
     try:
@@ -104,7 +102,7 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None,
                     repo, config, workspace, sha, folder, owner, timeout, deadline,
                     guard=guard, policy=policy, reservations=reservations, job=job,
                     attempt=attempt, verification=verification, excluded=excluded, retry=index,
-                    quality=quality, diagnostic=diagnostic, discard_workspace=discard_workspace,
+                    discard_workspace=discard_workspace,
                 )
             except NetworkFailure as exc:
                 if index == 2 or not getattr(exc, "retry_blocks", ()):
@@ -119,7 +117,7 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None,
 
 def verify_once(repo, config, workspace, sha, folder, owner, timeout, deadline, *,
                 guard, policy, reservations, job, attempt, verification, excluded, retry,
-                quality, diagnostic, discard_workspace):
+                discard_workspace):
     pool = policy if repo.get("compose") else None
     if pool:
         if reservations is None:
@@ -139,13 +137,13 @@ def verify_once(repo, config, workspace, sha, folder, owner, timeout, deadline, 
         return run_verification(
             repo, config, workspace, sha, folder, owner, timeout, deadline,
             guard, pool, reservations, job, attempt, verification, excluded, retry, fd,
-            quality, diagnostic, discard_workspace,
+            discard_workspace,
         )
 
 
 def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadline,
                      guard, pool, reservations, job, attempt, verification, excluded, retry, fd,
-                     quality, diagnostic, discard_workspace):
+                     discard_workspace):
 
     def remaining():
         return max(0, deadline - time.monotonic())
@@ -162,19 +160,11 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
         record["network_pool"] = {"pool": pool}
         if retry:
             record["network_retries"] = [f"checks-network-retry-{n}.json" for n in range(1, retry + 1)]
-    quality_policy = repo.get("ub_mode") or {}
-    process_budget = quality_policy.get("processes", 64)
     if compose:
         profiles_folder = workspace.parent / (name + "-profiles")
         profiles_folder.mkdir(mode=0o700)
         try:
             profiles = compose_files(config, compose, profiles_folder, workspace)
-            if quality is not None and quality_policy:
-                override = profiles_folder / "limits.yaml"
-                override.write_text(json.dumps({
-                    "services": {compose["service"]: {"pids_limit": process_budget}}
-                }))
-                profiles.extend(["-f", str(override)])
             stack = [
                 "docker",
                 "compose",
@@ -270,13 +260,6 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
             record["profile_sha256"] = hashlib.sha256(
                 json.dumps(model, sort_keys=True).encode()
             ).hexdigest()
-            if quality is not None and quality_policy:
-                service = model["services"][compose["service"]]
-                if "build" in service:
-                    raise ValueError("ub-mode requiere una imagen preparada para el servicio de checks")
-                mounts = [mount for mount in service.get("volumes", []) if mount["target"] == "/workspace"]
-                if len(mounts) != 1 or mounts[0]["type"] != "bind" or mounts[0]["source"] != str(workspace):
-                    raise ValueError("ub-mode requiere montar la copia de checks en /workspace")
             start = stack + [
                 "up",
                 "-d",
@@ -286,7 +269,6 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
                 str(timeout),
             ]
             execute = stack + ["exec", "-T", compose["service"]]
-            execute_control = stack + ["exec", "-T", "-w", "/workspace", compose["service"]]
             stop = stop_command(stack)
         except BaseException as exc:
             note_failure(record, exc)
@@ -317,13 +299,11 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
             f"{workspace}:/workspace",
             "-w",
             "/workspace",
-            *(["--pids-limit", str(process_budget)] if quality is not None and quality_policy else []),
             repo["runner_image"],
             "sleep",
             "infinity",
         ]
         execute = ["docker", "exec", name]
-        execute_control = ["docker", "exec", "-i", "-w", "/workspace", name]
         stop = ["docker", "rm", "-f", name]
     if discard_workspace:
         record["discard_workspace"] = True
@@ -345,7 +325,7 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
         if pool:
             reservation["state"] = "running"
             write_json(reservation_path, reservation)
-        for args in [] if diagnostic else repo["setup"] + repo["checks"]:
+        for args in repo["setup"] + repo["checks"]:
             then = time.monotonic()
             entry = {"argv": args}
             record["commands"].append(entry)
@@ -376,33 +356,7 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
             finally:
                 entry["seconds"] = round(time.monotonic() - then, 3)
         else:
-            if quality is None:
-                record["passed"] = True
-            else:
-                selection, preflight = quality
-
-                def execute_quality(args, **options):
-                    return command(execute_control + args, env=env, guard=guard,
-                                   output_limit=ub_checks.OUTPUT_LIMIT, **options)
-
-                observed = ub_checks.run(quality_policy, selection, execute_quality, remaining, preflight=preflight)
-                artefact = folder / "ub-mode.json"
-                write_artifact(artefact, observed)
-                record["ub_mode"] = {
-                    key: value for key, value in observed.items() if key not in {"report", "scope", "prior_debt", "equivalent", "findings"}
-                }
-                record["ub_mode"]["paths"] = len(selection["changed"])
-                record["ub_mode"]["findings"] = observed.get("findings", [])[:20]
-                record["ub_mode"]["artifact"] = f"{folder.name}/{artefact.name}"
-                record["ub_mode"]["configuration"] = digest(filtered(quality_policy))
-                toolchain = observed.get("report", {}).get("toolchain")
-                if isinstance(toolchain, dict):
-                    record["ub_mode"]["toolchain"] = toolchain
-                status = observed["status"]
-                record["passed"] = status in {"available", "passed", "not_applicable"}
-                if not record["passed"]:
-                    record["failure_kind"] = "functional" if status == "findings" else "infrastructure"
-                    record["retryable"] = status == "timeout"
+            record["passed"] = True
     except BaseException as exc:
         original = docker_failure(exc) if starting and not isinstance(exc, TaskStopped) else None
         original = original or exc

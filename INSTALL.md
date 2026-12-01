@@ -60,15 +60,31 @@ de desplegarlo. Conserva el paquete anterior mientras existan trabajos
 reanudables que requieran su revisión. Si uno queda bloqueado por identidad
 incompatible, restaura esa versión y usa `resume`.
 
-El registro anterior sigue siendo válido. Para cambios de código, añade
-`[repositories.ub_mode]` a cada repositorio con una imagen aprobada que incluya
-el adaptador y sus herramientas fijadas. El ejemplo de configuración muestra la
-ruta de instalación elegida por el operador y el comando de pruebas. Con el
-perfil omitido aún se activa la skill. Si el candidato cambia código cubierto
-por el ámbito por defecto, se bloquea ante la falta del adaptador. Ejecuta
-`masf doctor` para probar la disponibilidad del entorno configurado antes de
-admitir trabajos. El CI y los comandos de checks del repositorio conservan su
-función. Para Python, prepara la imagen con la receta local de `tools/ub-mode`
-y ejecuta el fixture del adaptador en runner y Compose antes de habilitar el
-repositorio.
-[Contrato del adaptador de controles](docs/implementacion.md#adaptador-de-controles-de-ub-mode).
+ub-mode se entrega como instrucciones de desarrollo a los agentes de cualquier
+lenguaje. No requiere instalar un adaptador ni configurar herramientas centrales.
+Cada repositorio conserva sus comandos de `setup`, `checks` y CI, con las
+herramientas y dependencias que haya aprobado la propia aplicación. Por ejemplo,
+un proyecto PHP puede ejecutar PHPUnit y su analizador, y uno Python su suite
+y su linter, sin que MASF añada otros controles por usar la skill.
+
+La tabla heredada `[repositories.ub_mode]` se acepta para facilitar la migración,
+pero se descarta al cargar el registro y no ejecuta comandos. Elimínala del TOML;
+si alguna de sus herramientas forma parte de las comprobaciones deseadas de la
+aplicación, incorpórala explícitamente a `checks` con sus dependencias preparadas
+en el entorno del proyecto. `doctor` comprueba el registro, el Engine y las CLIs,
+sin exigir Crapper, Dryer, Mutator ni un adaptador de lenguaje.
+
+Los trabajos con la adaptación v1 conocida adoptan la adaptación v2 de
+instrucciones para los intentos siguientes y conservan la identidad anterior en
+su historial. No se alteran los intentos ya registrados. La reanudación de un
+candidato bloqueado por los antiguos controles ejecuta únicamente sus checks de
+aplicación y una revisión nueva sobre el mismo SHA. No exige otra construcción
+por la retirada de esos controles. Los recursos manipulados o las identidades
+no reconocidas siguen rechazándose.
+
+Después de desplegar esta versión, reanuda el trabajo con una evidencia clara:
+
+```bash
+masf --config /ruta/privada/pilot.toml resume yuloma/masf#50 \
+  --evidence 'ub-mode actualizado a instrucciones; checks propios del proyecto'
+```

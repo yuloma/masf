@@ -9,13 +9,12 @@ import os
 import sqlite3
 import sys
 import threading
-import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import checks, ci, integration, network_pool, recovery, ub_checks, ub_mode
+from . import ci, integration, network_pool, recovery, ub_mode
 from .actions import ActionError, Decisions, process_pending, recorded_question
 from .config import ConfigError, load, xdg
 from .evidence import UNKNOWN_PROVENANCE, historical_role, provenance
@@ -101,23 +100,6 @@ def doctor(cfg, offline, config):
                 if observed
                 else "push y creación de PR pendientes de prueba",
             )
-            if repo.get("ub_mode"):
-                jobs = Path(os.environ.get("MASF_JOBS_DIR") or xdg("DATA", ".local/share") / "jobs")
-                jobs.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(prefix="doctor-", dir=jobs) as directory:
-                    root = Path(directory)
-                    root.chmod(0o755)
-                    workspace = root / "workspace"
-                    workspace.mkdir()
-                    result = checks.verify(
-                        repo, config, workspace, None, root / "evidence", uuid.uuid4().hex,
-                        cfg["service"]["step_timeout_seconds"],
-                        policy=policy, reservations=reservations,
-                        quality=(ub_checks.empty_scope(), True), diagnostic=True,
-                    )
-                    if not result["passed"]:
-                        raise RuntimeError(f"{repo['slug']}: {result.get('ub_mode')}")
-                    print(repo["slug"], "herramientas ub-mode disponibles")
             for name in sorted(set(repo["routing"].values())):
                 print(
                     command(

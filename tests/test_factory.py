@@ -355,8 +355,6 @@ class Delivery(TemporaryTest):
             sha=sha,
             passed=not failed,
             commands=[{"argv": ["test"], "code": int(failed)}],
-            **({"ub_mode": {"status": "not_applicable", "configuration": worker.digest({})}}
-               if sha != self.base and not failed else {}),
         )
 
     def api(self, endpoint, *opts, stdin=None):
@@ -395,78 +393,96 @@ class Delivery(TemporaryTest):
         self.assertEqual(self.roles, ["plan", "build", "build", "review"])
         self.assertEqual(self.job["state"], "pr_open")
 
-    def test_resume_rechecks_legacy_candidate_without_ub_mode_report(self):
-        self.changed = "greeting.txt"
+    def test_project_checks_handle_mixed_languages_without_quality_tools(self):
+        self.changed = "app.py"
+        self.repo["setup"] = [["project-setup"]]
+        self.repo["checks"] = [["project-tests"], ["project-lint"]]
+        # Persisted legacy policies must not add checks to the application's commands.
+        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/must-not-run"], "test_command": ["other-tests"]}
 
-        def interrupted(role, *args, **kwargs):
-            if role == "review":
-                raise KeyboardInterrupt("interrupted before review")
-            return self.agent(role, *args, **kwargs)
+        def mixed(role, job, cfg, workspace, *args, **kwargs):
+            result = self.agent(role, job, cfg, workspace, *args, **kwargs)
+            if role == "build":
+                (workspace / "app.php").write_text("<?php echo 1;\n")
+                (workspace / "app.js").write_text("const value = 1;\n")
+            return result
 
-        def legacy_check(sha):
-            report = self.check(sha)
-            report.pop("ub_mode", None)
-            return report
-
-        with (patch.object(providers, "invoke", interrupted),
-              patch.object(self.worker, "test", legacy_check)):
-            with self.assertRaises(KeyboardInterrupt):
-                self.worker.process()
-        candidate = self.job["candidate"]
-        self.assertTrue(self.job["checks"]["passed"])
+        with (patch.object(providers, "invoke", mixed),
+              patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
+              patch.object(worker.checks, "command", return_value="") as docker):
+            self.worker.process()
+        self.assertEqual(self.job["state"], "pr_open")
+        self.assertEqual(self.roles, ["plan", "build", "review"])
         self.assertNotIn("ub_mode", self.job["checks"])
+        executed = [call.args[0][-1] for call in docker.call_args_list if call.args[0][1] == "exec"]
+        self.assertEqual(executed, ["project-setup", "project-tests", "project-lint"] * 2)
+        self.assertIn("Activación declarada: sí", self.prs[0]["body"])
+        self.assertNotIn("Controles observados", self.prs[0]["body"])
+
+    def test_project_check_failure_still_requests_repair(self):
+        self.changed = "app.php"
+        self.repo["checks"] = [["phpunit"]]
+        candidate_running = False
+        rejected = False
+
+        def docker(argv, **kwargs):
+            nonlocal candidate_running, rejected
+            if argv[1] == "run":
+                mount = argv[argv.index("-v") + 1].removesuffix(":/workspace")
+                candidate_running = (Path(mount) / "app.php").exists()
+            if argv[1] == "exec" and candidate_running and not rejected:
+                rejected = True
+                raise RuntimeError("docker (1): project regression")
+            return ""
 
         with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
-              patch.object(worker.checks, "command", return_value="")):
+              patch.object(worker.checks, "command", side_effect=docker)):
+            self.worker.process()
+        self.assertTrue(rejected)
+        self.assertEqual(self.roles, ["plan", "build", "build", "review"])
+        self.assertEqual(self.job["state"], "pr_open")
+        self.assertEqual(self.job["checks"]["commands"][0]["argv"], ["phpunit"])
+
+    def test_resume_legacy_quality_block_preserves_candidate_and_evidence(self):
+        self.changed = "app.py"
+
+        def old_checks(sha):
+            if sha == self.base:
+                return self.check(sha)
+            return {"sha": sha, "passed": False, "commands": [], "failure_kind": "infrastructure",
+                    "ub_mode": {"status": "unsupported", "reason": "Código sin herramienta aplicable"}}
+
+        with (patch.object(self.worker, "test", old_checks),
+              self.assertRaisesRegex(RuntimeError, "Fallo de infraestructura en checks")):
+            self.worker.process()
+        candidate = self.job["candidate"]
+        previous = ub_mode.load().identity | {
+            "adaptation": ub_mode.LEGACY_ADAPTATION, "tools": ub_mode.LEGACY_TOOLS}
+        self.job["build"]["ub_mode"]["identity"] = previous
+        queue.save(self.worker.db, self.job, "checking", ub_mode_policy=previous)
+        old_report = self.worker.evidence / "legacy-checks.json"
+        old_report.write_text(json.dumps(self.job["checks"]))
+        old_contents = old_report.read_bytes()
+
+        def interrupted(role, *args, **kwargs):
+            self.assertEqual(role, "review")
+            raise KeyboardInterrupt("restart after project checks")
+
+        with (patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)),
+              patch.object(worker.checks, "command", return_value=""),
+              patch.object(providers, "invoke", interrupted),
+              self.assertRaises(KeyboardInterrupt)):
+            self.worker.process()
+        self.assertTrue(self.job["checks"]["passed"])
+        self.assertNotIn("ub_mode", self.job["checks"])
+        with patch.object(self.worker, "test", side_effect=AssertionError("checks already current")):
             self.worker.process()
         self.assertEqual(self.job["published_head"], candidate)
-        self.assertEqual(self.job["checks"]["ub_mode"]["status"], "not_applicable")
         self.assertEqual(self.roles, ["plan", "build", "review"])
-        self.assertEqual(len(self.prs), 1)
-
-    def test_ub_mode_controls_use_candidate_sha_and_publish_distinct_evidence(self):
-        self.changed = "app.py"
-        self.repo["ub_mode"] = {"command": ["/opt/masf-tools/ub-mode-check"], "test_command": ["test"]}
-        observed = []
-        toolchain = {"tools": ub_mode.TOOLS, "adapter_sha256": "a" * 64}
-
-        def docker(argv, **options):
-            if argv[-1] != "/opt/masf-tools/ub-mode-check":
-                return ""
-            request = json.loads(options["stdin"])
-            report = {key: request[key] for key in ("version", "run", "scope", "tools")}
-            report["toolchain"] = toolchain
-            observed.append(request)
-            if request["mode"] == "preflight":
-                report.update(available=True)
-            else:
-                self.assertEqual(request["scope"]["changed"], ["app.py"])
-                self.assertEqual(request["scope"]["input_sha"], self.base)
-                report.update(
-                    baseline="passed",
-                    crapper={"coverage": {"app.py": 1},
-                             "metrics": [{"path": "app.py", "site": "module", "score": 1, "start": 1, "end": 1}]},
-                    dryer={"scanned": ["app.py"], "duplicates": []},
-                    mutator={"baseline": "passed",
-                             "sites": [{"path": "app.py", "site": "constant", "status": "killed", "line": 1}]},
-                )
-            return json.dumps(report)
-
-        with patch.object(self.worker, "test", worker.Worker.test.__get__(self.worker)), \
-                patch.object(worker.checks, "command", side_effect=docker):
-            self.worker.process()
-
-        self.assertEqual([request["mode"] for request in observed], ["preflight", "check"])
-        sha = self.job["published_head"]
-        self.assertEqual(observed[-1]["scope"]["candidate"], sha)
-        report = self.job["checks"]["ub_mode"]
-        self.assertEqual(report["status"], "passed")
-        self.assertEqual(report["toolchain"], toolchain)
-        self.assertTrue((self.worker.evidence / report["artifact"]).is_file())
-        self.assertIn("Entrega del controlador: transport_completed", self.prs[0]["body"])
-        self.assertIn("Activación declarada: sí", self.prs[0]["body"])
-        self.assertIn("Controles observados: passed", self.prs[0]["body"])
-        self.assertIn(f"/commit/{sha}", self.prs[0]["body"])
+        self.assertEqual(self.job["rounds"], 1)
+        self.assertEqual(self.job["ub_mode_policy_history"], [previous])
+        self.assertEqual(self.job["build"]["ub_mode"]["identity"], previous)
+        self.assertEqual(old_report.read_bytes(), old_contents)
 
     def test_review_retry(self):
         self.reject_review = True

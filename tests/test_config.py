@@ -111,30 +111,25 @@ integration = ["integration"]
         self.assert_invalid(routed + policy.replace('integration = ["integration"]\n', ""),
                             REPO + ".merge_policy.proof_checks.integration", "la clase elevated exige integración")
 
-    def test_ub_mode_config_and_online_diagnostic(self):
+    def test_legacy_quality_profile_does_not_add_diagnostics_or_checks(self):
         config = "".join(CONFIG.values()) + """[repositories.ub_mode]
-command = ["/opt/masf-tools/ub-mode-check"]
-test_command = ["true"]
+command = ["/missing/retired-adapter"]
+test_command = ["not-the-project-tests"]
 """
         self.config.write_text(config)
         self.assertEqual(self.doctor(self.config).returncode, 0)
         cfg = load(self.config)
-        self.assertEqual(cfg["repositories"][0]["ub_mode"]["max_mutation_sites"], 500)
-        self.assert_invalid(config + "max_mutation_sites = 0\n", REPO + ".ub_mode.max_mutation_sites",
-                            "se requiere un entero entre 1 y 20000")
-        self.config.write_text(config)
+        self.assertNotIn("ub_mode", cfg["repositories"][0])
+        self.assertEqual(cfg["repositories"][0]["checks"], [["true"]])
         with (patch.object(ub_mode, "RESOURCE", self.bundle),
               patch.object(ub_mode, "COMMIT", TEST_COMMIT),
               patch.object(cli, "command", return_value="fixture CLI"),
               patch.object(cli, "api", return_value=[]) as github,
-              patch.dict("os.environ", {"MASF_JOBS_DIR": str(self.root / "jobs")}),
               patch.object(cli, "xdg", return_value=self.root / "state"),
-              patch.object(cli.checks, "verify", return_value={"passed": True}) as verify,
+              patch("masf.checks.verify", side_effect=AssertionError("no central quality checks")),
               patch.object(sys, "stdout")):
             cli.doctor(cfg, False, self.config)
         github.assert_called_once_with(f"repos/{SLUG}/issues?per_page=1")
-        self.assertTrue(verify.call_args.kwargs["diagnostic"])
-        self.assertTrue(verify.call_args.kwargs["quality"][1])
 
     def test_required_sections_missing_or_wrong_type(self):
         for section in ("service", "runner", "providers", "routing", "repositories"):

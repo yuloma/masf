@@ -59,22 +59,10 @@ setup = []
 checks = [["python3", "-m", "unittest", "discover", "-s", "tests"]]
 protected_paths = [".github/workflows/**"]
 
-# Controles de código. Activar al preparar y aprobar el adaptador en la imagen.
-# Para Python, prepara el runner o servicio Compose con tools/ub-mode/Dockerfile.
-# test_command se ejecuta en una copia con rutas relativas y mide cobertura Python.
-# [repositories.ub_mode]
-# command = ["/opt/masf-tools/ub-mode-check"]
-# test_command = ["python3", "-m", "unittest", "discover", "-s", "tests"]
-# suffixes = [".py"]
-# timeout_seconds = 120
-# processes = 64
-# max_changed_paths = 50
-# max_comparison_paths = 2000
-# max_mutation_sites = 500
-# [repositories.ub_mode.exclude]
-# "generated/**" = "Generado por el proceso de compilación aprobado"
-# [repositories.ub_mode.equivalent]
-# "app.py:identificador-estable" = "Equivalencia verificada en revisión de ingeniería"
+# ub-mode aporta instrucciones de desarrollo y no requiere configuración adicional.
+# Cada aplicación define sus comprobaciones en setup, checks y su CI existente.
+# Para añadir análisis estático, cobertura o mutación, usa sus comandos aprobados
+# y prepara las dependencias en la imagen o el perfil del propio proyecto.
 
 # Ejemplo opcional para este destino con los tres proveedores habilitados.
 # [repositories.routing]

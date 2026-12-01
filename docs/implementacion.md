@@ -267,102 +267,37 @@ Con un Engine local en Linux y la imagen del controlador disponible, ejecuta el 
 
 La aceptación local de las mutaciones requiere el simulador con precondición sobre ambas referencias. En GitHub queda pendiente disponer de una operación con esa garantía para activar el merge automático.
 
-## Adaptador de controles de ub-mode
+## Instrucciones ub-mode y comprobaciones de cada aplicación
 
-Configura `repositories.ub_mode.command` como argv de un ejecutable preparado
-bajo `/opt/masf-tools` y `test_command` como el argv de las pruebas aprobadas.
-Las extensiones por defecto son `[".py"]`. Los límites predeterminados son 120
-segundos, 64 procesos, 50 rutas cambiadas, 2000 rutas de comparación y 500 sitios
-de mutación. El plazo de etapa puede acortar el de los controles. El perfil
-puede justificar exclusiones por patrón relativo y mutantes equivalentes
-supervivientes por clave `ruta:sitio`. Cada entrada requiere un motivo verificable.
-Los hunks que solo eliminan líneas se anclan a la línea superviviente anterior
-o a la línea 1 cuando la eliminación está al principio. La aceptación comprueba
-eliminaciones al principio, en medio y al final del archivo, y ejecuta un caso
-de eliminación de código con las herramientas reales en runner y Compose.
-El transporte simulado verifica que Claude Code recibe `--add-dir /workspace`
-desde `/tmp`, conserva `acceptEdits` en build y `plan` en los roles de lectura.
+El controlador entrega el recurso upstream íntegro y verificado, con una
+adaptación MASF v2 que conserva las prácticas de desarrollo y los límites de
+cada rol. La skill no añade herramientas, umbrales, dependencias ni gates por
+lenguaje. Las referencias upstream a Crapper, Dryer y Mutator solo se ejecutan
+cuando la aplicación los haya incluido en sus comprobaciones aprobadas.
 
-El controlador envía una petición JSON v1 por stdin y espera un objeto JSON por
-stdout. En `preflight` el adaptador comprueba ejecutables y revisiones y devuelve
-`available: true` cuando estén disponibles. En `check` recibe el alcance con
-`changed`, `ranges`, `comparison` y los identificadores Git de los blobs en
-`blobs`, el comando de pruebas, los umbrales y los
-presupuestos. Respeta `max_mutation_sites` antes de ejecutar mutantes. Usa
-directorios efímeros propios para informes y workers. Un error de herramienta se
-comunica con código distinto de cero. El informe devuelve `version`, `run`,
-`scope` y `tools` de la petición para verificar la correlación. Si hay código de
-salida distinto de cero, el controlador registra el fallo y conserva el informe
-solo si está vinculado a esa petición. En el diagnóstico, un informe vinculado
-con `available: false` registra la falta de herramienta. Para un análisis
-completo debe incluir:
+MASF ejecuta `setup` y `checks` del registro del proyecto en su runner o perfil
+Compose habitual y mantiene el seguimiento de su CI. Los fallos ordinarios,
+reintentos, revisión y rutas protegidas conservan su efecto. La tabla heredada
+`repositories.ub_mode` se acepta como tabla y se descarta al cargar el registro;
+no añade diagnósticos ni comandos. No se requieren adaptadores Python o PHP.
 
-- `baseline` con el resultado de las pruebas aprobadas y `crapper` con
-  `coverage` por archivo y `metrics` con `path`, `site`, `score`, `start` y `end`.
-- `dryer` con las rutas comparadas en `scanned` y `duplicates` con `left`,
-  `right`, `left_lines`, `right_lines` y `similarity`.
-- `mutator` con `baseline` y `sites` con `path`, `line`, `site` y `status`
-  (`killed`, `survived` o `uncovered`).
+La adaptación se versiona y verifica mediante SHA-256 sin modificar el original.
+Solo se reconoce como migrable la identidad v1 conocida con el mismo upstream
+verificado. Los intentos siguientes adoptan v2 y el trabajo conserva la identidad
+anterior en `ub_mode_policy_history`. Los checkpoints de build incompatibles se
+vuelven a ejecutar con las nuevas instrucciones. Un candidato ya construido se
+conserva: los checks que contienen resultados de los controles antiguos se
+repiten una vez con los comandos propios de la aplicación y se renueva la
+revisión. Los informes antiguos siguen disponibles como evidencia histórica.
 
-El adaptador Python usa las APIs fijadas de Crapper para calcular CRAP, de Dryer
-para comparar las estructuras que extrae, incluidas las cortas, y de Mutator
-para descubrir y aplicar mutantes. Conserva los umbrales del controlador y
-registra las versiones de las dependencias, las huellas del parser, las fuentes
-y el adaptador. El preflight verifica esa instalación y señala si el ejecutable
-de pruebas ya está presente. El setup aprobado puede aportarlo antes del check.
-
-Construye la variante de aceptación a partir de la imagen bootstrap local.
-Conserva el ID de la imagen base para reproducir la prueba.
-
-```bash
-docker image inspect masf-runner:issue46-bootstrap --format '{{.Id}}'
-docker build --pull=false --network=none -t masf-ub-mode:local tools/ub-mode
-```
-
-También se puede preparar una instalación nueva en el runner Linux x86_64 con
-Python 3.11 y soporte de `venv`. Usa una ruta nueva de instalación, los tres
-clones locales con los objetos Git fijados, un directorio de wheels para esa
-plataforma y el caché local del parser. `toolchain.json` fija las dependencias de
-ejecución y `prepare.py` fija las de construcción. El script usa `git archive`,
-instala con `--no-index` y valida el parser y las fuentes instaladas.
-
-```bash
-python3 tools/ub-mode/prepare.py /opt/masf-tools \
-  --git-sources /ruta/upstream --wheelhouse /ruta/wheels \
-  --parser-cache /ruta/parser-cache
-```
-
-El comando de pruebas debe ser repetible y tener acceso al código mediante
-rutas relativas a su directorio de trabajo. Emplea un Python que admita la inicialización de
-`sitecustomize`. Conserva la convención de código 0 para una prueba aprobada y
-1 para una prueba que falla. La instrumentación exige cobertura de la copia y,
-para contabilizar un mutante como eliminado, que las pruebas alcancen su sitio.
-Los archivos analizados se contrastan con los blobs del candidato. Cada mutante
-se ejecuta en una copia nueva tras un baseline aprobado. Un archivo seleccionado
-sin métricas o sin sitios en las líneas afectadas exige diagnóstico o una
-exclusión justificada del operador.
-
-Para actualizar la skill, verifica los objetos locales y regenera su manifiesto
-con `scripts/prepare-ub-mode.py`. Al modificar la adaptación, actualiza su versión
-y SHA-256. Para actualizar las herramientas, cambia las revisiones de
-`masf/ub_mode.py` y `tools/ub-mode/toolchain.json`, verifica las nuevas fuentes y
-actualiza sus huellas y el cierre de dependencias. Reconstruye las imágenes con
-una etiqueta nueva y repite la aceptación en runner y Compose antes de cambiar
-el registro.
-
-Con la imagen de pruebas ya presente en el Engine local, ejecuta el fixture
-Python de aceptación en ambos entornos de checks.
-
-```bash
-MASF_TEST_NETWORK_CONFIG=/ruta/privada/network-test.toml \
-  MASF_TEST_ENGINE=1 MASF_UB_MODE_TEST_IMAGE=masf-ub-mode:local \
-  python3 -m unittest tests.test_ub_engine -v
-```
-
-El fixture verifica que las pruebas del proyecto pasan y exige un candidato
-aprobado y casos que bloqueen por complejidad, semejanza con un archivo
-preexistente y mutantes supervivientes. Comprueba los límites exactos de 10 y
-0,8 con resultados reales. También se puede ejecutar el fixture fuera de Docker
-con `MASF_UB_MODE_TEST_ADAPTER=/opt/masf-tools/ub-mode-check python3 -m unittest tests.test_ub_engine.UbModeLocal -v`.
-El resultado local cubre el adaptador y las herramientas. Registra por separado
-la imagen y los resultados efectivamente observados en el Engine.
+**Criterio de aceptación.** Ejecuta
+`python3 -m unittest tests.test_ub_mode tests.test_factory.Delivery tests.test_config -v`.
+Con Git temporal, proveedores y Docker simulados se verifica la entrega íntegra
+a Codex, Cursor y Claude Code, la integridad de los recursos, la migración
+acotada de identidad y el rechazo de identidades desconocidas. Un candidato
+Python/PHP/JavaScript ejecuta exactamente los comandos de su aplicación sin
+invocar herramientas centrales. Un fallo de PHPUnit provoca reparación. La
+reanudación de un fallo heredado conserva candidato, ronda e informes y reutiliza
+los checks propios vigentes después de un reinicio. `doctor` con configuración
+heredada no llama a controles retirados. Ejecuta también la suite completa, la
+validación TOML, `doctor --offline` y el smoke Docker cuando exista Engine.

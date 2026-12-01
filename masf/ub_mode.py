@@ -9,10 +9,13 @@ from pathlib import Path
 RESOURCE = Path(__file__).with_name("ub_mode")
 ORIGIN = "https://github.com/unclebob/ub-mode"
 COMMIT = "3da62bf3fcfd2034de41f30d920d2739e566171f"
-ADAPTATION_VERSION = 1
-ADAPTATION_SHA256 = "c42740cc659fff4558902b51a3e31d4e9ed11db6ea229af5d4ea03880da155e3"
+ADAPTATION_VERSION = 2
+ADAPTATION_SHA256 = "0c9f44006cd4127331dfbf1bd7be2fd3bca3ba222e24fc55ad41c5394941d5c4"
 FILES = ("SKILL.md", "README.md", "LICENSE")
-TOOLS = {
+LEGACY_ADAPTATION = {
+    "version": 1, "sha256": "c42740cc659fff4558902b51a3e31d4e9ed11db6ea229af5d4ea03880da155e3",
+}
+LEGACY_TOOLS = {
     "crapper": "fdd0c01387e4211c74b23c2cdd11c06d90883838",
     "dryer": "ad371d460854b937039410d2c3889a4da94a753a",
     "mutator": "264dc965fa79b60942018143e7e323b517635a69",
@@ -79,12 +82,12 @@ def load(expected=None):
             "origin": ORIGIN, "commit": COMMIT, "sha256": hashes["SKILL.md"],
             "resources": hashes,
             "adaptation": {"version": ADAPTATION_VERSION, "sha256": sha256(adaptation)},
-            "tools": TOOLS.copy(),
         }
         if (identity["adaptation"] != manifest["adaptation"]
                 or identity["adaptation"]["sha256"] != ADAPTATION_SHA256):
             raise ValueError("versión o SHA-256 de la adaptación incorrectos")
-        if expected is not None and identity != expected:
+        legacy = identity | {"adaptation": LEGACY_ADAPTATION, "tools": LEGACY_TOOLS}
+        if expected is not None and expected not in (identity, legacy):
             raise ValueError("la instalación contiene otra versión")
         return Bundle(identity, (
             adaptation.decode("utf-8") + "\n\n# Texto upstream completo\n\n"

@@ -399,7 +399,7 @@ def run_verification(repo, config, workspace, sha, folder, owner, timeout, deadl
                 if isinstance(toolchain, dict):
                     record["ub_mode"]["toolchain"] = toolchain
                 status = observed["status"]
-                record["passed"] = status in {"available", "passed", "not_applicable"}
+                record["passed"] = status in {"available", "passed", "not_applicable", "disabled"}
                 if not record["passed"]:
                     record["failure_kind"] = "functional" if status == "findings" else "infrastructure"
                     record["retryable"] = status == "timeout"

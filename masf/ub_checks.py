@@ -200,6 +200,8 @@ def bound_report(output, request):
 
 
 def run(policy, selection, execute, remaining, *, preflight=False):
+    if not policy:
+        return {"status": "disabled", "reason": "Perfil repositories.ub_mode no configurado", "scope": selection}
     if not preflight and selection["unsupported"]:
         return {"status": "unsupported", "reason": "Código sin herramienta aplicable", "scope": selection}
     if not preflight and not selection["changed"]:

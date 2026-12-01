@@ -268,6 +268,13 @@ históricos conservan la evidencia existente. Si se reanuda un candidato
 pendiente de publicar con checks que carecen de la evidencia de ub-mode, el
 controlador vuelve a comprobar el mismo SHA y somete el resultado a revisión.
 
+El perfil `[repositories.ub_mode]` activa los controles de código de forma
+explícita. Si se omite, se registra `disabled` con su motivo y alcance sin
+ejecutar herramientas. Se mantienen los checks ordinarios, la revisión y las
+protecciones, así como la entrega y declaración de la skill. Un resultado
+`disabled` no acredita la aprobación de los controles de calidad. La falta de
+herramientas o un lenguaje sin soporte bloquean cuando el perfil está configurado.
+
 Los controles del candidato usan el diff acumulado entre base y candidato en el
 almacén Git y registran también el SHA de entrada al intento. Se envían rutas
 explícitas, rangos de líneas e identificadores de blob al entorno de

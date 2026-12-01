@@ -269,6 +269,23 @@ La aceptación local de las mutaciones requiere el simulador con precondición s
 
 ## Adaptador de controles de ub-mode
 
+El perfil `[repositories.ub_mode]` es opcional. Si se omite, el informe del
+candidato registra `disabled`, el motivo y el alcance, y no invoca herramientas.
+Esto permite continuar con Python u otros lenguajes usando los checks ordinarios
+y la revisión, y conserva la entrega y declaración de la skill. Al configurar
+el perfil, sus controles son obligatorios: un lenguaje sin soporte o una
+herramienta no disponible impiden aprobar el candidato. Los cambios del perfil
+invalidan la evidencia anterior; la reanudación comprueba el mismo candidato.
+
+**Criterio de aceptación.** Con Git temporal, proveedores y Docker simulados,
+`python3 -m unittest tests.test_ub_mode tests.test_factory.Delivery -v` verifica
+que un candidato Python o mixto sin perfil continúa con estado `disabled`,
+conserva su alcance y no llama al adaptador. La reanudación de un fallo heredado
+recomprueba el mismo SHA sin otra construcción y reutiliza los checks vigentes
+tras un reinicio. Activar el perfil invalida esa evidencia y vuelve a bloquear
+ante código sin soporte; las pruebas existentes mantienen los fallos por
+hallazgos, infraestructura, checks ordinarios y revisión.
+
 Configura `repositories.ub_mode.command` como argv de un ejecutable preparado
 bajo `/opt/masf-tools` y `test_command` como el argv de las pruebas aprobadas.
 Las extensiones por defecto son `[".py"]`. Los límites predeterminados son 120

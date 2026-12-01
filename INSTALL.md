@@ -60,12 +60,15 @@ de desplegarlo. Conserva el paquete anterior mientras existan trabajos
 reanudables que requieran su revisión. Si uno queda bloqueado por identidad
 incompatible, restaura esa versión y usa `resume`.
 
-El registro anterior sigue siendo válido. Para cambios de código, añade
+El registro anterior sigue siendo válido. Para activar los controles de código, añade
 `[repositories.ub_mode]` a cada repositorio con una imagen aprobada que incluya
 el adaptador y sus herramientas fijadas. El ejemplo de configuración muestra la
 ruta de instalación elegida por el operador y el comando de pruebas. Con el
-perfil omitido aún se activa la skill. Si el candidato cambia código cubierto
-por el ámbito por defecto, se bloquea ante la falta del adaptador. Ejecuta
+perfil omitido aún se activa la skill y los controles se registran como
+`disabled`, con su motivo y alcance, sin invocar herramientas ni bloquear el
+trabajo por falta del adaptador o por lenguajes sin soporte. Con el perfil
+configurado, los fallos de herramientas y el código sin soporte siguen
+bloqueando. Ejecuta
 `masf doctor` para probar la disponibilidad del entorno configurado antes de
 admitir trabajos. El CI y los comandos de checks del repositorio conservan su
 función. Para Python, prepara la imagen con la receta local de `tools/ub-mode`

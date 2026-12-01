@@ -206,6 +206,16 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(result["status"], "findings")
                 self.assertEqual([item["tool"] for item in result["findings"]], [name])
 
+    def test_omitted_profile_disables_controls_for_python_and_mixed_scopes(self):
+        for selection in (self.selection, self.selection | {"unsupported": ["app.js"]},
+                          ub_checks.empty_scope()):
+            with self.subTest(scope=selection):
+                result = ub_checks.run({}, selection, self.fail, lambda: 60)
+                self.assertEqual(result["status"], "disabled")
+                self.assertIn("repositories.ub_mode", result["reason"])
+                self.assertEqual(result["scope"], selection)
+                self.assertNotIn("report", result)
+
     def test_technical_applicability_and_operator_exception(self):
         for edit in (
             lambda r: r.update(run="old"),
@@ -228,7 +238,7 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(ub_checks.run(self.policy, self.selection, fail, lambda: 60)["status"], status)
         for selection, expected in ((ub_checks.empty_scope(), "not_applicable"),
                                     (self.selection | {"unsupported": ["server.go"]}, "unsupported")):
-            result = ub_checks.run({}, selection, self.fail, lambda: 60)
+            result = ub_checks.run(self.policy, selection, self.fail, lambda: 60)
             self.assertEqual(result["status"], expected)
 
     def test_nonzero_exit_preserves_only_current_report_and_cannot_pass(self):

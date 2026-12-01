@@ -744,7 +744,7 @@ class Worker:
             expected_controls = digest(filtered(configured_controls or {}))
             prior_controls = report.get("ub_mode") or {}
             controls_changed = (prior_controls.get("configuration") != expected_controls
-                                or prior_controls.get("status") not in {"passed", "not_applicable"})
+                                or prior_controls.get("status") not in {"passed", "not_applicable", "disabled"})
             if report.get("sha") != candidate or not report.get("passed") or controls_changed:
                 report = self.test(candidate)
                 if not report["passed"]:

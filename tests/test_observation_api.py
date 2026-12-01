@@ -32,6 +32,7 @@ CONFIG = f'''
 version = 1
 [service]
 max_build_rounds = 2
+poll_seconds = 60
 [[repositories]]
 slug = "{SLUG}"
 enabled = true
@@ -141,6 +142,10 @@ class ObservationAPI(unittest.TestCase):
                     detail = self.get(JOB)["data"]
                     self.assertFalse(detail["actions_enabled"])
                     self.assertEqual(detail["actions_mode"], "disabled")
+                    jobs = self.get("/v1/jobs")["data"]
+                    self.assertTrue(jobs)
+                    self.assertTrue(all(not job["actions_enabled"] and job["actions_mode"] == "disabled"
+                                        for job in jobs))
                     self.get(JOB + "/actions", 404)
                     self.assertEqual(request(self.port, JOB + "/actions", "POST")[0], 405)
                 finally:
@@ -486,6 +491,8 @@ class ObservationAPI(unittest.TestCase):
             self.assertEqual(observe.observe(self.db, queue.api, cfg, {SLUG: 7}), 0)
             snapshot = self.get(PULL)["data"]
             original = snapshot["ci"]
+            self.assertEqual(snapshot["poll_seconds"], 60)
+            self.assertEqual(original["sha"], snapshot["head"]["sha"])
             endpoint = f"{REPO}/commits/{PILOT_HEAD}/check-runs"
             github.failures[endpoint, 1] = ProcessError("temporary", "HTTP/2 503 Unavailable\n\n{}", "HTTP 503")
             self.assertGreater(observe.observe(self.db, queue.api, cfg, {SLUG: 7}), 0)

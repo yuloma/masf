@@ -8,6 +8,27 @@ masf --config /ruta/privada/config.toml observe-api --read-only
 
 Usa el directorio de estado de la instalación (`$XDG_STATE_HOME/masf`, por defecto `~/.local/state/masf`). El observador con montajes de solo lectura también sirve esta vista. `--port` cambia el puerto del HTTP. [API de observación y despliegue](observacion.md).
 
+## Consultar el tablero
+
+**Trabajos** abre el tablero. Cada par de identificador de repositorio y número de issue ocupa una sola columna. La agrupación describe lo observado en el controlador.
+
+| Columna | Estados de MASF |
+| --- | --- |
+| En curso | `planning`, `building`, `retry_wait` |
+| Requiere atención | `needs_input`, `blocked` |
+| Verificación | `checking`, `reviewing` |
+| Integración | `publishing`, `pr_open`, `merge_review` |
+| En cola | `queued` |
+| Terminados | `merged`, `closed`, `cancelled` |
+
+Si aparece un estado que el panel aún desconoce, se muestra en **Otros estados**. Un reintento programado muestra **Reintento automático**, su fecha prevista y la etapa a la que volverá cuando se hayan registrado. Una intervención muestra la causa y la reanudación prevista si consta. La hora de cada tarjeta es el inicio del intento activo comunicado por MASF. El proveedor corresponde a ese mismo intento. Las fechas se muestran en la zona horaria del navegador. La tarjeta identifica una comprobación local correcta solo si su SHA coincide con el candidato vigente o, en ausencia de candidato, con el SHA publicado.
+
+En **Buscar trabajos**, escribe parte de un título o repositorio, o un número de issue exacto con o sin `#`. Combina la búsqueda con **Repositorio** y **Estado** y pulsa **Filtrar**. **Listado** muestra el mismo conjunto de trabajos. Por ejemplo, `http://127.0.0.1:8765/dashboard/?state=building&layout=list` abre el listado de trabajos en construcción. La URL guarda los filtros aplicados y la presentación. El título de la tarjeta abre el detalle y **Volver al tablero** o **Volver al listado** restaura ese contexto. **Ver evidencia** lleva a la cronología. **Revisar intervención** abre el panel correspondiente cuando el servicio admite intervenciones.
+
+El panel recorre todas las páginas de la selección antes de mostrar trabajos y contadores. Consolida las identidades repetidas si la cola cambia durante la lectura. Si falla una página, indica que faltan datos y conserva la última lectura completa cuando existe. **Actualizar** vuelve a recorrer la selección. Los formularios de intervención requieren una lectura actualizada en el panel y el servidor vuelve a validar el contexto al recibir y aplicar la decisión.
+
+En **PR y CI**, el head, la fecha de observación y los errores de sondeo acompañan el resumen de checks. **CI correcto** requiere evidencia del head actual, lecturas correctas de las fuentes de CI y reglas de rama en el mismo sondeo, requisitos conocidos y checks observados que hayan finalizado con una conclusión compatible. El panel considera desactualizada una observación que supera dos intervalos de `service.poll_seconds` según el reloj del navegador, queda por detrás de la observación del PR o depende de una fuente de CI cuyo sondeo falló. Las ejecuciones históricas conservan su propio SHA. La revisión de integración, la política registrada y los bloqueos se muestran por separado. La autoridad sobre la integración sigue en el controlador.
+
 ## Elegir el modo de intervención
 
 La tabla `[observer.actions]` separa la habilitación de las acciones de la autenticación. Colócala al nivel superior del TOML, por ejemplo al final del archivo.
@@ -66,7 +87,7 @@ Para operar desde otro equipo, abre un túnel SSH autenticado y visita `http://1
 ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 operador@host-central
 ```
 
-En **Intervenciones**, abre el trabajo. En modo local, el detalle carga directamente los formularios disponibles. En modo autenticado, escribe el token y pulsa **Consultar acciones**. La pestaña conserva el token en memoria mientras mantienes abierto el detalle. La bandeja distingue preguntas, cambios de alcance y bloqueos. El detalle muestra los SHAs y evidencia, el efecto previsto de cada acción y el recibo. Selecciona la acción ofrecida, escribe el motivo o la respuesta y marca la confirmación antes de enviar.
+En **Intervenciones**, abre el trabajo. Desde **Trabajos**, también puedes usar **Revisar intervención** en la tarjeta. En modo local, el detalle carga directamente los formularios disponibles. En modo autenticado, escribe el token y pulsa **Consultar acciones**. La pestaña conserva el token en memoria mientras mantienes abierto el detalle. La bandeja distingue preguntas, cambios de alcance y bloqueos. El detalle muestra los SHAs y evidencia, el efecto previsto de cada acción y el recibo. Selecciona la acción ofrecida, escribe el motivo o la respuesta y marca la confirmación antes de enviar.
 
 | Acción | Efecto y comprobación |
 | --- | --- |
@@ -94,7 +115,7 @@ MASF_DASHBOARD_BROWSER=1 MASF_DASHBOARD_EVIDENCE=/tmp/masf-dashboard-evidence \
   python3 -m unittest tests.test_dashboard_browser -v
 ```
 
-Las capturas numeradas cubren cola, etapa activa en móvil, trabajo terminado, error de autenticación, conflicto, respuesta, ruta protegida, checks, reanudación completa, timeout, reparación de CI e intervención local sin credenciales. La prueba sigue la aceptación y la aplicación mediante el recibo y comprueba que la cronología muestra el avance del mismo trabajo. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
+Compara `17-tablero-1440.png` y `18-tablero-390.png` con la referencia visual aportada por el operador. Revisa la jerarquía, los rótulos, el foco, el contraste y la lectura de títulos, repositorios y SHAs largos. Las demás capturas cubren carga, error, cola vacía, observación de solo lectura y los flujos de intervención y CI. La aceptación sigue el recibo hasta su aplicación, comprueba el evento correspondiente y recorre una cola de más de 100 trabajos. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
 
 ## Instrucciones y comprobaciones del proyecto
 

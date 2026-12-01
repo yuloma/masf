@@ -1,9 +1,11 @@
 """Optional Chromium acceptance using the same loopback APIs as the operator."""
 
+import json
 import os
 import threading
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from masf import cli, queue, worker
@@ -15,12 +17,13 @@ from tests.test_dashboard import JOB, TOKEN, create_fixture
                      "requires local Playwright and Chromium")
 class BrowserFixture(unittest.TestCase):
     local_actions = False
+    read_only = False
 
     def setUp(self):
         from playwright.sync_api import expect, sync_playwright
 
         self.expect = expect
-        self.app = create_fixture(self, local=self.local_actions)
+        self.app = create_fixture(self, local=self.local_actions, read_only=self.read_only)
         self.origin = f"http://127.0.0.1:{self.app.port}"
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
@@ -30,10 +33,10 @@ class BrowserFixture(unittest.TestCase):
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
 
-    def capture(self, name):
+    def capture(self, name, *, full_page=True):
         folder = Path(os.environ.get("MASF_DASHBOARD_EVIDENCE", "/tmp/masf-dashboard-evidence"))
         folder.mkdir(parents=True, exist_ok=True)
-        self.page.screenshot(path=folder / f"{name}.png", full_page=True)
+        self.page.screenshot(path=folder / f"{name}.png", full_page=full_page)
         self.assertEqual(self.errors, [])
 
     def dashboard(self, query=""):
@@ -113,7 +116,232 @@ class LocalDashboardBrowser(BrowserFixture):
         self.capture("15-intervencion-local")
 
 
+class ReadOnlyDashboardBrowser(BrowserFixture):
+    read_only = True
+
+    def test_observer_shows_evidence_without_offering_actions(self):
+        self.app.scenario()
+        self.assertEqual(self.app.run_ready(), 0)
+        self.dashboard()
+        card = self.page.locator(".job-card")
+        self.expect(card.get_by_text("Solo observación")).to_be_visible()
+        self.expect(card.get_by_role("link", name="Revisar intervención")).to_have_count(0)
+        card.get_by_role("link", name="Ver evidencia").click()
+        self.expect(self.page.get_by_role("heading", name="Cronología")).to_be_visible()
+        self.expect(self.page.get_by_text("Acciones deshabilitadas en este servicio.")).to_be_visible()
+        self.expect(self.page.get_by_role("button", name="Enviar decisión")).to_have_count(0)
+        self.capture("21-observacion")
+
+
 class DashboardBrowser(BrowserFixture):
+    def test_board_projects_the_complete_queue_and_preserves_filters(self):
+        app = self.app
+        columns = {
+            "En curso": ("planning", "building", "retry_wait"),
+            "Requiere atención": ("needs_input", "blocked"),
+            "Verificación": ("checking", "reviewing"),
+            "Integración": ("publishing", "pr_open", "merge_review"),
+            "En cola": ("queued",),
+            "Terminados": ("merged", "closed", "cancelled"),
+        }
+        titles = {
+            "planning": "Preparar la migración del catálogo",
+            "building": "Añadir búsqueda por etiqueta",
+            "retry_wait": "Repetir la verificación del perfil",
+            "needs_input": "Aclarar los campos de exportación",
+            "blocked": "Actualizar los archivos protegidos",
+            "checking": "Validar el índice de artículos",
+            "reviewing": "Revisar el contrato de observación",
+            "publishing": "Publicar la corrección del formulario",
+            "pr_open": "Mostrar el estado de cada consulta",
+            "merge_review": "Evaluar la integración del historial",
+            "queued": "Documentar los filtros guardados",
+            "merged": "Conservar el contexto del listado",
+            "closed": "Retirar la opción duplicada",
+            "cancelled": "Archivar la limpieza de prueba",
+        }
+        slug = app.job["slug"]
+        rows = []
+        number = 2
+        for states in columns.values():
+            for state in states:
+                body = {"title": titles[state]}
+                if state == "blocked":
+                    body.update(reason="Revisar el alcance", retry="checking")
+                if state == "retry_wait":
+                    body["recovery_wait"] = {"until": 1893456000, "stage": "building"}
+                if state in ("pr_open", "merge_review"):
+                    body["pr_number"] = 20 + number
+                rows.append((123, number, slug, state, json.dumps(body)))
+                number += 1
+        with app.worker.db:
+            app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
+        self.dashboard()
+        self.capture("17-tablero-1440")
+        self.page.keyboard.press("Tab")
+        self.expect(self.page.get_by_role("link", name="Saltar al contenido")).to_be_focused()
+        self.assertEqual(self.page.evaluate("getComputedStyle(document.activeElement).outlineStyle"), "solid")
+        for selector in (".job-repo", ".job-title", ".badge.active", ".badge.blocked",
+                         ".badge.verify", ".badge.integrate", ".badge.done"):
+            contrast = self.page.locator(selector).first.evaluate(r"""item => {
+                const luminance = color => {
+                    const channels = color.match(/\d+/g).slice(0, 3).map(value => {
+                        const channel = Number(value) / 255;
+                        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+                    });
+                    return .2126 * channels[0] + .7152 * channels[1] + .0722 * channels[2];
+                };
+                const foreground = luminance(getComputedStyle(item).color);
+                let surface = item;
+                while (getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") {
+                    surface = surface.parentElement;
+                }
+                const background = luminance(getComputedStyle(surface).backgroundColor);
+                return (Math.max(foreground, background) + .05) / (Math.min(foreground, background) + .05);
+            }""")
+            self.assertGreaterEqual(contrast, 4.5, selector)
+        self.page.evaluate("document.activeElement.blur()")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.capture("18-tablero-390")
+        self.page.set_viewport_size({"width": 1440, "height": 1000})
+        other = "otro/" + "repositorio" * 7
+        rows.clear()
+        rows.extend((999, number, other, "closed", json.dumps({"title": "Trabajo archivado"}))
+                    for number in range(1, 100))
+        title = "Resultado posterior " + "título-largo-" * 12
+        rows.append((999, 112, other, "building", json.dumps({"title": title, "candidate": "a" * 40})))
+        with app.worker.db:
+            app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
+        self.dashboard()
+        board = self.page.locator(".board")
+        for column, states in columns.items():
+            region = board.get_by_role("region", name=column, exact=True)
+            for state in states:
+                self.expect(region.locator(".job-title").filter(has_text=titles[state])).to_have_count(1)
+            count = len(states) + {"En curso": 1, "En cola": 1, "Terminados": 99}.get(column, 0)
+            self.expect(region.locator(".column-count")).to_have_text(str(count))
+        self.expect(board.locator(".job-card")).to_have_count(len(rows) + 1 + sum(map(len, columns.values())))
+        self.expect(board.get_by_text("Reintento automático", exact=True)).to_be_visible()
+        self.expect(board.get_by_text("Revisar el alcance", exact=True)).to_be_visible()
+
+        self.page.get_by_role("searchbox", name="Buscar trabajos").fill("resultado posterior")
+        self.page.get_by_role("button", name="Filtrar").click()
+        self.expect(board.locator(".job-card")).to_have_count(1)
+        self.page.get_by_label("Repositorio").select_option(other)
+        self.page.get_by_label("Estado").select_option("building")
+        self.page.get_by_role("button", name="Filtrar").click()
+        board_url = self.page.url
+        self.expect(board.get_by_role("region", name="En curso").locator(".column-count")).to_have_text("1")
+        self.page.get_by_role("link", name="Listado", exact=True).click()
+        list_url = self.page.url
+        self.expect(self.page.locator(".job-title")).to_have_count(1)
+        self.page.get_by_role("link", name="#112 · " + title).click()
+        self.expect(self.page.get_by_role("heading", name=title)).to_be_visible()
+        self.page.get_by_role("link", name="Volver al listado").click()
+        self.assertEqual(self.page.url, list_url)
+        self.page.get_by_role("link", name="Tablero", exact=True).click()
+        self.assertEqual(self.page.url, board_url)
+        for search in ("#112", other):
+            self.page.get_by_role("searchbox", name="Buscar trabajos").fill(search)
+            self.page.get_by_role("button", name="Filtrar").click()
+            self.expect(board.locator(".job-card")).to_have_count(1)
+
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.capture("19-tablero-movil-titulo-largo")
+        self.page.get_by_role("link", name="#112 · " + title).click()
+        self.expect(self.page.get_by_role("heading", name=title)).to_be_visible()
+        self.expect(self.page.get_by_text("a" * 40, exact=True).first).to_be_visible()
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.dashboard("?q=sin-coincidencias")
+        self.expect(self.page.get_by_text("No hay trabajos para estos filtros.")).to_be_visible()
+        self.capture("25-tablero-sin-coincidencias")
+
+    def test_board_handles_incomplete_reads_and_empty_queue(self):
+        app = self.app
+        slug = app.job["slug"]
+        with app.worker.db:
+            app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)",
+                                     [(123, n, slug, "queued", "{}") for n in range(2, 102)])
+        fail_next_page = True
+
+        def intercept(route):
+            params = parse_qs(urlsplit(route.request.url).query)
+            if fail_next_page and params.get("offset") == ["100"]:
+                route.fulfill(status=503)
+            else:
+                route.continue_()
+
+        self.page.route("**/v1/jobs?*", intercept)
+        self.page.add_init_script("""
+            const fetchNow = window.fetch;
+            const ready = new Promise(resolve => { window.releaseReads = resolve; });
+            window.fetch = (...args) => ready.then(() => fetchNow(...args));
+        """)
+        self.page.goto(self.origin + "/dashboard/", wait_until="domcontentloaded")
+        self.expect(self.page.locator("#main")).to_have_attribute("aria-busy", "true")
+        self.expect(self.page.locator("#notice")).to_contain_text("Cargando datos")
+        self.capture("22-tablero-cargando")
+        self.page.evaluate("window.releaseReads()")
+        self.expect(self.page.locator("#notice")).to_contain_text("No se pudo leer")
+        self.expect(self.page.locator("#notice")).to_contain_text("Faltan páginas")
+        self.expect(self.page.locator(".job-card")).to_have_count(0)
+        self.capture("23-tablero-error")
+        fail_next_page = False
+        self.refresh()
+        self.expect(self.page.locator(".job-card")).to_have_count(101)
+        fail_next_page = True
+        self.refresh()
+        self.expect(self.page.locator("#notice")).to_contain_text("Se conserva la última lectura")
+        self.expect(self.page.locator("#freshness")).to_contain_text("desactualizados")
+        self.expect(self.page.locator(".job-card")).to_have_count(101)
+        self.capture("24-tablero-desactualizado", full_page=False)
+        fail_next_page = False
+        with app.worker.db:
+            app.worker.db.execute("DELETE FROM jobs")
+        self.refresh()
+        self.expect(self.page.get_by_text("La cola de trabajos está vacía.")).to_be_visible()
+        self.capture("20-tablero-vacio")
+
+    def test_pull_ci_requires_fresh_observations_for_the_current_head(self):
+        app = self.app
+        app.open_ci_pr()
+        app.snapshot_ci("completed", "success")
+        self.dashboard("?view=pulls")
+        self.expect(self.page.get_by_text("CI correcto", exact=True)).to_be_visible()
+        self.expect(self.page.get_by_text("Revisión de integración", exact=True)).to_be_visible()
+        self.expect(self.page.get_by_text("Política de integración", exact=True)).to_be_visible()
+        self.expect(self.page.get_by_role("button", name="Integrar")).to_have_count(0)
+
+        def verify_status(change, status):
+            def intercept(route):
+                response = route.fetch()
+                body = response.json()
+                change(body["data"][0])
+                route.fulfill(response=response, json=body)
+
+            self.page.route("**/v1/pulls?*", intercept)
+            self.refresh()
+            self.expect(self.page.get_by_text(status, exact=True)).to_be_visible()
+            self.expect(self.page.get_by_text("CI correcto", exact=True)).to_have_count(0)
+            self.page.unroute("**/v1/pulls?*", intercept)
+
+        verify_status(lambda pull: pull.update(ci=None), "CI desconocido")
+        verify_status(lambda pull: pull["head"].update(sha="a" * 40), "CI de otro SHA")
+        def old_snapshot(pull):
+            pull["observed_at"] = pull["ci"]["observed_at"] = "2020-01-01T00:00:00+00:00"
+
+        verify_status(old_snapshot, "CI desactualizado")
+        verify_status(lambda pull: pull["ci"]["errors"].update(check_runs={"message": "Sondeo temporal"}),
+                      "CI desactualizado")
+        app.snapshot_ci("queued", None)
+        self.refresh()
+        self.expect(self.page.get_by_text("CI pendiente", exact=True)).to_be_visible()
+        app.snapshot_ci("completed", "failure")
+        self.refresh()
+        self.expect(self.page.get_by_text("CI fallido", exact=True)).to_be_visible()
+
     def test_overview_active_and_terminal_keyboard_mobile(self):
         app = self.app
         self.dashboard()
@@ -125,7 +353,7 @@ class DashboardBrowser(BrowserFixture):
         self.page.get_by_role("button", name="Filtrar").click()
         self.page.get_by_role("link", name="#1 · Add a greeting").click()
         self.expect(self.page.get_by_role("heading", name="Add a greeting")).to_be_visible()
-        self.expect(self.page.get_by_role("link", name="Volver al listado")).to_have_attribute("href", "/dashboard/?state=queued")
+        self.expect(self.page.get_by_role("link", name="Volver al tablero")).to_have_attribute("href", "/dashboard/?state=queued")
 
         ready, release = threading.Event(), threading.Event()
         agent = worker.providers.invoke
@@ -171,9 +399,10 @@ class DashboardBrowser(BrowserFixture):
         app = self.app
         app.scenario()
         self.assertEqual(app.run_ready(), 0)
-        self.dashboard("?view=intervention")
-        self.expect(self.page.get_by_text("Pregunta", exact=True)).to_be_visible()
-        self.page.get_by_role("link", name="#1 · Add a greeting").click()
+        self.dashboard()
+        self.page.get_by_role("region", name="Requiere atención").get_by_role(
+            "link", name="Revisar intervención").click()
+        self.expect(self.page.locator("#intervention")).to_be_focused()
         self.expect(self.page.get_by_text("¿Para quién es el saludo?", exact=True).first).to_be_visible()
         self.authenticate("incorrecto")
         self.expect(self.page.get_by_text("Token de operador inválido")).to_be_visible()
@@ -188,6 +417,12 @@ class DashboardBrowser(BrowserFixture):
         self.retry_after_lost_response("Para Ana")
         self.assertEqual(app.apply_pending(), 0)
         self.applied("Planificación")
+        receipt_id = self.page.get_by_role("heading", name="Recibo de la decisión").locator("..").locator(
+            "dl div").filter(has_text="Recibo").locator("dd").inner_text()
+        applied_event = self.page.locator("#timeline details").filter(has_text=receipt_id).filter(has_text="Aplicada")
+        self.expect(applied_event).to_have_count(1)
+        applied_event.locator("summary").click()
+        self.expect(applied_event.get_by_text(receipt_id, exact=True)).to_be_visible()
         self.capture("06-respuesta-aplicada")
 
         self.assertEqual(app.run_ready(), 1)

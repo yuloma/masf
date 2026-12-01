@@ -114,6 +114,7 @@ def registry(cfg):
         visible[key] = public.fields(repo, "slug enabled label base_branch")
     return visible, {"service": {
         "max_build_rounds": service.get("max_build_rounds"),
+        "poll_seconds": service.get("poll_seconds"),
         "max_ci_technical_retries": service.get("max_ci_technical_retries", 2),
         "max_recovery_attempts": service.get("max_recovery_attempts", 2),
     }}
@@ -674,7 +675,8 @@ class View:
                                      (row["repo_id"], row["number"], row["sha"])).fetchone()
         return value | {
             "source_observation": self.source_errors(row["slug"], row["number"]),
-            "ci": public.snapshot(decode(ci_row)) if ci_row else None,
+            "poll_seconds": self.cfg["service"]["poll_seconds"],
+            "ci": {"sha": row["sha"], **public.snapshot(decode(ci_row))} if ci_row else None,
         }
 
 
@@ -747,9 +749,11 @@ class ObservationHandler(BaseHTTPRequestHandler):
                 return
             with closing(connect_readonly(self.server.root)) as db:
                 payload = View(db, self.server.root, self.server.config).dispatch(segments[2:], Query(query))
-            if len(segments) == 5 and segments[2] == "jobs":
-                payload["data"].update(actions_enabled=self.server.actions is not None,
-                                       actions_mode=self.server.actions_mode)
+            if segments[2] == "jobs" and len(segments) in (3, 5):
+                jobs = payload["data"] if len(segments) == 3 else [payload["data"]]
+                for job in jobs:
+                    job.update(actions_enabled=self.server.actions is not None,
+                               actions_mode=self.server.actions_mode)
             self.respond(200, payload, head=head)
         except (RequestError, ActionError) as exc:
             self.respond(exc.status, {"error": {"code": exc.code, "message": exc.message}}, head=head)

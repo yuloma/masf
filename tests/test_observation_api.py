@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import uuid
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +20,7 @@ import yaml
 from masf import cli, observe, queue
 from masf.evidence import digest, explanation, model
 from masf.observation_api import DEFAULT_PORT, ObservationServer, connect_readonly
-from masf.system import ProcessError
+from masf.system import ProcessError, command, docker_env
 from tests.test_observation import BASE, CANDIDATE, NEW_HEAD, PILOT_HEAD, REPO, SLUG
 from tests.test_observation import GitHub, check, job, pull, run
 
@@ -86,24 +88,85 @@ class ObservationAPI(unittest.TestCase):
         self.assertEqual(result["version"], 1)
         return result
 
+    def test_observer_action_configuration(self):
+        auth = self.directory / "operator.json"
+        auth.touch(mode=0o600)
+        auth.write_text(json.dumps({"operator": "Operadora", "token": "a" * 32}))
+        cases = (
+            ("", None, "disabled"),
+            ("", auth, "authenticated"),
+            ("require_authentication = false", None, "disabled"),
+            ("enabled = false\nrequire_authentication = false", None, "disabled"),
+            ("enabled = true\nrequire_authentication = false", None, "local"),
+            ("enabled = true", auth, "authenticated"),
+            ("enabled = true", None, "--actions-token-file"),
+            ("enabled = false", auth, "enabled"),
+            ("require_authentication = false", auth, "require_authentication"),
+            ("enabled = 1", None, "booleano"),
+            ("require_authentication = 'false'", None, "booleano"),
+            ("unknown = true", None, "opción desconocida"),
+        )
+        for settings, token_file, expected in cases:
+            with self.subTest(settings=settings, expected=expected):
+                self.config.write_text(CONFIG + ("\n[observer.actions]\n" + settings if settings else ""))
+                if expected not in {"disabled", "local", "authenticated"}:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        with ObservationServer(self.root, self.config, 0, token_file):
+                            pass
+                    continue
+                with ObservationServer(self.root, self.config, 0, token_file) as server:
+                    self.assertEqual(server.actions_mode, expected)
+                    self.assertEqual(server.actions is not None, expected != "disabled")
+
+    def test_explicit_readonly_start_overrides_local_actions(self):
+        self.config.write_text(CONFIG + "\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
+        with ObservationServer(self.root, self.config, 0, read_only=True) as server:
+            self.assertEqual(server.actions_mode, "disabled")
+            self.assertIsNone(server.actions)
+        with self.assertRaisesRegex(ValueError, "--read-only es incompatible con --actions-token-file"):
+            ObservationServer(self.root, self.config, 0, self.directory / "unused.json", read_only=True)
+
+    def test_disabled_actions_with_authentication_switched_off_use_readonly_registry(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.config.write_text(CONFIG + "\n[observer.actions]\nenabled = false\nrequire_authentication = false\n")
+        self.config.chmod(0o400)
+        self.root.chmod(0o500)
+        self.addCleanup(self.root.chmod, 0o700)
+        with ObservationServer(self.root, self.config, 0) as server:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                runner = executor.submit(server.serve_forever, .01)
+                try:
+                    self.port = server.server_port
+                    detail = self.get(JOB)["data"]
+                    self.assertFalse(detail["actions_enabled"])
+                    self.assertEqual(detail["actions_mode"], "disabled")
+                    self.get(JOB + "/actions", 404)
+                    self.assertEqual(request(self.port, JOB + "/actions", "POST")[0], 405)
+                finally:
+                    server.shutdown()
+                runner.result()
+
     def test_cli_uses_default_port_without_binding_the_operational_port(self):
         with patch.object(sys, "argv", ["masf", "--config", str(self.config), "observe-api"]), \
                 patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root.parent)}), \
                 patch.object(cli, "serve_observation") as serve:
             self.assertEqual(cli.main(), 0)
-        serve.assert_called_once_with(self.root, self.config, DEFAULT_PORT, None)
+        serve.assert_called_once_with(self.root, self.config, DEFAULT_PORT, None, read_only=False)
 
     def test_cli_loopback_custom_port_with_readonly_files(self):
         with closing(socket.socket()) as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+        self.config.write_text(CONFIG + "\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
         self.config.chmod(0o400)
         self.root.chmod(0o500)
         self.addCleanup(self.root.chmod, 0o700)
         (self.root / "queue.sqlite3").chmod(0o400)
         env = {"PATH": os.environ["PATH"], "XDG_STATE_HOME": str(self.root.parent)}
         process = subprocess.Popen(
-            [sys.executable, "-m", "masf.cli", "--config", str(self.config), "observe-api", "--port", str(port)],
+            [sys.executable, "-m", "masf.cli", "--config", str(self.config), "observe-api",
+             "--port", str(port), "--read-only"],
             cwd=PROJECT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -112,6 +175,9 @@ class ObservationAPI(unittest.TestCase):
             status, _, body = request(port, "/v1/repositories")
             self.assertEqual(status, 200, body)
             self.assertEqual(json.loads(body)["data"][0]["slug"], "unused/project")
+            status, _, body = request(port, JOB)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["data"]["actions_mode"], "disabled")
             with closing(socket.create_connection(("127.0.0.1", port), timeout=1)):
                 with self.assertRaises(OSError):
                     socket.create_connection(("127.0.0.2", port), timeout=1)
@@ -132,12 +198,32 @@ class ObservationAPI(unittest.TestCase):
     def test_observer_container_limits_data_and_privileges(self):
         service = yaml.safe_load((PROJECT / "examples/docker/observer.yaml").read_text())["services"]["observer"]
         self.assertEqual(service["network_mode"], "host")
+        self.assertIn("--read-only", service["command"])
         self.assertTrue(service["read_only"])
         self.assertEqual(service["cap_drop"], ["ALL"])
         self.assertIn("no-new-privileges:true", service["security_opt"])
         self.assertEqual(set(service["environment"]), {"XDG_STATE_HOME", "PYTHONDONTWRITEBYTECODE"})
         self.assertEqual({mount["target"] for mount in service["volumes"]}, {"/etc/masf/config.toml", "/var/lib/masf"})
         self.assertTrue(all(mount["read_only"] for mount in service["volumes"]))
+
+    def test_observer_action_overrides_only_add_required_access(self):
+        def override(name):
+            path = PROJECT / "examples/docker" / name
+            return yaml.safe_load(path.read_text())["services"]["observer"]
+
+        actions = override("observer-actions.yaml")
+        self.assertEqual(set(actions), {"command", "environment", "volumes"})
+        self.assertEqual(set(actions["environment"]), {"HOME", "GH_TOKEN", "GH_NO_UPDATE_NOTIFIER", "MASF_JOBS_DIR"})
+        mounts = {mount["target"]: mount for mount in actions["volumes"]}
+        self.assertEqual(set(mounts), {"/var/lib/masf", "/etc/masf-installation", actions["environment"]["MASF_JOBS_DIR"]})
+        self.assertFalse(mounts.pop("/var/lib/masf")["read_only"])
+        self.assertTrue(all(mount["read_only"] for mount in mounts.values()))
+        auth = override("observer-authentication.yaml")
+        self.assertEqual(set(auth), {"command", "volumes"})
+        token, = auth["volumes"]
+        self.assertTrue(token["read_only"])
+        self.assertEqual(auth["command"][:-2], actions["command"])
+        self.assertEqual(auth["command"][-2:], ["--actions-token-file", token["target"]])
 
     def test_immediate_writer_transaction_keeps_reads_coherent_then_commit_is_visible(self):
         old = self.get(JOB)["data"]
@@ -434,6 +520,93 @@ class ObservationAPI(unittest.TestCase):
         self.assertEqual(repair["intervention"]["retry_stage"], "checks")
         self.assertEqual(repair["repair"]["limits"]["build_limit"], 2)
         self.assertEqual(repair["repair"]["diagnostics"][0]["sources"], ["https://api.github.com/" + endpoint])
+
+
+@unittest.skipUnless(os.environ.get("MASF_TEST_ENGINE") == "1"
+                     and os.environ.get("MASF_TEST_OBSERVER_IMAGE"),
+                     "requires an approved local Engine and observer image")
+class ObserverEngine(unittest.TestCase):
+    def test_compose_modes_preserve_observer_isolation(self):
+        for mode in ("disabled", "local", "authenticated"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="masf-observer-") as directory:
+                self.check_mode(Path(directory), mode)
+
+    def check_mode(self, directory, mode):
+        state, jobs = directory / "state", directory / "jobs"
+        jobs.mkdir()
+        config_dir = directory / "config"
+        config_dir.mkdir()
+        config = config_dir / "installation.toml"
+        settings = "enabled = true"
+        if mode != "authenticated":
+            settings += "\nrequire_authentication = false"
+        config.write_text(CONFIG + "\n[observer.actions]\n" + settings + "\n")
+        with closing(queue.connect(state)) as db, db:
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?,?)",
+                       (7, 10, SLUG, "queued", json.dumps({
+                           "repo_id": 7, "number": 10, "slug": SLUG, "state": "queued",
+                       })))
+        with closing(socket.socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        args = ["docker", "compose", "--env-file", "/dev/null", "-p", "masf-observer-" + uuid.uuid4().hex,
+                "-f", str(PROJECT / "examples/docker/observer.yaml")]
+        env = docker_env() | {
+            "MASF_STATE_DIR": str(state), "MASF_OBSERVER_CONFIG": str(config),
+            "MASF_UID": str(os.getuid()), "MASF_GID": str(os.getgid()), "MASF_OBSERVER_PORT": str(port),
+            "MASF_CONTROLLER_IMAGE": os.environ["MASF_TEST_OBSERVER_IMAGE"],
+        }
+        mounts = {"/etc/masf/config.toml": False, "/var/lib/masf": mode != "disabled"}
+        if mode != "disabled":
+            args += ["-f", str(PROJECT / "examples/docker/observer-actions.yaml")]
+            env |= {"MASF_OBSERVER_CONFIG_DIR": str(config_dir), "MASF_OBSERVER_CONFIG_NAME": config.name,
+                    "MASF_JOBS_DIR": str(jobs), "GH_TOKEN": "fixture-only"}
+            mounts |= {str(jobs): False, "/etc/masf-installation": False}
+        if mode == "authenticated":
+            args += ["-f", str(PROJECT / "examples/docker/observer-authentication.yaml")]
+            auth = directory / "operator.json"
+            auth.touch(mode=0o600)
+            auth.write_text(json.dumps({"operator": "Operadora de prueba", "token": "a" * 32}))
+            env["MASF_OBSERVER_TOKEN_FILE"] = str(auth)
+            mounts["/run/masf-observer/operator.json"] = False
+
+        def compose(*parts):
+            return command([*args, *parts], env=env, timeout=30)
+
+        compose("config", "--quiet")
+        try:
+            compose("up", "-d", "--no-build", "--pull", "never")
+            container = compose("ps", "-aq", "observer")
+            info, = json.loads(command(["docker", "inspect", container], env=env, timeout=10))
+            host = info["HostConfig"]
+            self.assertTrue(host["ReadonlyRootfs"])
+            self.assertFalse(host["Privileged"])
+            self.assertEqual(host["NetworkMode"], "host")
+            self.assertEqual(host["CapDrop"], ["ALL"])
+            self.assertIn("no-new-privileges:true", host["SecurityOpt"])
+            self.assertEqual({mount["Destination"]: mount["RW"] for mount in info["Mounts"]}, mounts)
+            names = {item.split("=", 1)[0] for item in info["Config"]["Env"]}
+            self.assertFalse(names - {"PATH", "HOME", "HOSTNAME", "XDG_STATE_HOME", "PYTHONDONTWRITEBYTECODE",
+                                      "GH_TOKEN", "GH_NO_UPDATE_NOTIFIER", "MASF_JOBS_DIR"})
+            self.assertEqual("GH_TOKEN" in names, mode != "disabled")
+            self.assertEqual(self.wait_for_observer(port)["actions_mode"], mode)
+            with closing(socket.socket()) as probe:
+                probe.settimeout(1)
+                self.assertNotEqual(probe.connect_ex(("127.0.0.2", port)), 0)
+        finally:
+            compose("down")
+
+    def wait_for_observer(self, port):
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                status, _, body = request(port, JOB)
+                self.assertEqual(status, 200, body)
+                return json.loads(body)["data"]
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
 
 
 if __name__ == "__main__":

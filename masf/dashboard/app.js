@@ -174,8 +174,16 @@ let receipt = null;
 let draft = { kind: "", evidence: "", confirmed: false, options: {} };
 const actionURL = "/v1/jobs/" + jobID + "/actions";
 
-async function actionRequest(signal, attempt, receiptID) {
-  const headers = { Authorization: "Bearer " + credential };
+function canUseActions(job) {
+  return job?.actions_enabled && (job.actions_mode === "local" || Boolean(credential));
+}
+
+function decisionOrigin(origin) {
+  return origin === "api_local_unauthenticated" ? "Local sin autenticación" : origin;
+}
+
+async function actionRequest(job, signal, attempt, receiptID) {
+  const headers = job.actions_mode === "local" ? {} : { Authorization: "Bearer " + credential };
   const options = { signal, headers, cache: "no-store" };
   if (attempt) {
     headers["Idempotency-Key"] = attempt.key;
@@ -196,9 +204,9 @@ async function actionRequest(signal, attempt, receiptID) {
 }
 
 async function readActions(signal, job) {
-  if (!credential || !job.actions_enabled || !job.intervention.pending) return null;
+  if (!canUseActions(job) || !job.intervention.pending) return null;
   try {
-    return await actionRequest(signal);
+    return await actionRequest(job, signal);
   } catch (error) {
     if (error.status === 401) credential = "";
     actionNotice = error.status ? error.message : "No se pudieron leer las acciones.";
@@ -208,10 +216,10 @@ async function readActions(signal, job) {
 }
 
 async function readReceipt(signal, job) {
-  if (!credential || !job.actions_enabled || receipt?.status !== "accepted") return;
+  if (!canUseActions(job) || receipt?.status !== "accepted") return;
   const id = receipt.id;
   try {
-    const current = await actionRequest(signal, null, id);
+    const current = await actionRequest(job, signal, null, id);
     if (receipt?.id === id) receipt = current;
   } catch {
     // Keep displaying the confirmed receipt while the service is temporarily unavailable.
@@ -788,6 +796,7 @@ function decisionForm(job, offers) {
 
 function actionPanel(job) {
   if (!job.actions_enabled) return node("p", "Acciones deshabilitadas en este servicio.", { class: "meta" });
+  const available = canUseActions(job);
   const offers = actionContext?.actions || [];
   const retry = node("button", "Reintentar el mismo envío", { type: "button", name: "retry" });
   retry.addEventListener("click", sendDecision);
@@ -795,23 +804,24 @@ function actionPanel(job) {
     node("p", actionNotice, { role: "status", class: actionError ? "action-status error" : "action-status" }),
     actionContext && actionContext.revision !== job.revision && job.intervention.pending
       ? node("p", "El contexto acaba de cambiar. Actualiza el trabajo y revisa la decisión.", { class: "meta" }) : null,
-    !credential ? authForm() : null,
-    credential && (actionContext?.pending || receipt?.status === "accepted")
+    !available ? authForm() : null,
+    available && (actionContext?.pending || receipt?.status === "accepted")
       ? node("p", "El controlador tiene una decisión pendiente de aplicación.")
-      : credential && actionContext && !offers.length ? node("p", "El servidor no ofrece acciones para este estado.") : null,
-    credential && offers.length && receipt?.status !== "accepted" ? decisionForm(job, offers) : null,
-    credential && submission && !sending ? retry : null,
+      : available && actionContext && !offers.length ? node("p", "El servidor no ofrece acciones para este estado.") : null,
+    available && offers.length && receipt?.status !== "accepted" ? decisionForm(job, offers) : null,
+    available && submission && !sending ? retry : null,
   ], { id: "operator-actions" });
 }
 
 async function sendDecision() {
-  if (!submission || sending || !credential) return;
+  const job = currentData?.job;
+  if (!submission || sending || !canUseActions(job)) return;
   sending = true;
   actionNotice = "Enviando decisión…";
   actionError = false;
   paint();
   try {
-    receipt = await actionRequest(AbortSignal.timeout(15000), submission);
+    receipt = await actionRequest(job, AbortSignal.timeout(15000), submission);
     draft = { kind: "", evidence: "", confirmed: false, options: {} };
     submission = null;
     actionContext = null;
@@ -841,7 +851,7 @@ function operationCard(operation, resultingState) {
   return node("div", [
     node("h3", label(decisionNames, decision.kind)),
     fields([["Operador", operation.executor || decision.operator], ["Fecha", when(operation.at || decision.at)],
-      ["Origen", decision.origin], ["Revisión esperada", decision.expected_revision],
+      ["Origen", decisionOrigin(decision.origin)], ["Revisión esperada", decision.expected_revision],
       ["Modelo", "No aplica"], ["SHA", sha(operation.sha)], ["Estado resultante", label(states, resultingState)],
       ["Motivo del bloqueo", decision.reason], ["Feedback", decision.evidence || operation.explanation?.reason],
       ["Recibo", decision.id],
@@ -987,7 +997,8 @@ function jobPage({ job, attempts, events, ci }) {
     receipt ? section("Recibo de la decisión", node("div", [
       node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
         : label(decisionResults, receipt.status), { role: "status" }),
-      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Decisión", label(decisionNames, receipt.kind)],
+      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Origen", decisionOrigin(receipt.origin)],
+        ["Decisión", label(decisionNames, receipt.kind)],
         ["Aceptada", when(receipt.accepted_at)],
         ...(receipt.applied_at ? [["Aplicada por el controlador", when(receipt.applied_at)],
           ["Estado reanudado", label(states, receipt.state)]] : []),

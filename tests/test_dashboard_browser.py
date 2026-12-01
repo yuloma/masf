@@ -13,12 +13,14 @@ from tests.test_dashboard import JOB, TOKEN, create_fixture
 
 @unittest.skipUnless(os.environ.get("MASF_DASHBOARD_BROWSER") == "1",
                      "requires local Playwright and Chromium")
-class DashboardBrowser(unittest.TestCase):
+class BrowserFixture(unittest.TestCase):
+    local_actions = False
+
     def setUp(self):
         from playwright.sync_api import expect, sync_playwright
 
         self.expect = expect
-        self.app = create_fixture(self)
+        self.app = create_fixture(self, local=self.local_actions)
         self.origin = f"http://127.0.0.1:{self.app.port}"
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
@@ -61,6 +63,57 @@ class DashboardBrowser(unittest.TestCase):
     def accepted(self):
         self.expect(self.page.get_by_text("Aceptada · pendiente de aplicación", exact=True)).to_be_visible()
 
+    def retry_after_lost_response(self, text):
+        idempotency_keys = []
+
+        def lose_first_response(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            idempotency_keys.append(route.request.headers["idempotency-key"])
+            if len(idempotency_keys) == 1:
+                route.fetch()
+                route.abort()
+            else:
+                route.continue_()
+
+        self.page.route("**/actions", lose_first_response)
+        self.decision(text)
+        self.page.get_by_role("button", name="Reintentar el mismo envío").click()
+        self.accepted()
+        self.assertEqual(len(idempotency_keys), 2)
+        self.assertEqual(idempotency_keys[0], idempotency_keys[1])
+        self.page.unroute("**/actions", lose_first_response)
+
+
+class LocalDashboardBrowser(BrowserFixture):
+    local_actions = True
+
+    def test_local_intervention_without_token(self):
+        app = self.app
+        app.scenario()
+        self.assertEqual(app.run_ready(), 0)
+        received = []
+
+        def record_action(request):
+            if "/actions" in request.url:
+                received.append(request)
+
+        self.page.on("request", record_action)
+        self.dashboard("?job=" + JOB.removeprefix("/v1/jobs/"))
+        self.expect(self.page.get_by_label("Respuesta", exact=True)).to_be_visible()
+        self.expect(self.page.get_by_label("Token del operador")).to_have_count(0)
+        self.expect(self.page.get_by_role("button", name="Consultar acciones")).to_have_count(0)
+        self.retry_after_lost_response("Para Ana")
+        self.assertEqual(app.apply_pending(), 0)
+        self.applied("Planificación")
+        self.expect(self.page.get_by_text("Local sin autenticación", exact=True).first).to_be_visible()
+        self.assertTrue(any(request.method == "POST" for request in received))
+        self.assertTrue(all("authorization" not in request.all_headers() for request in received))
+        self.capture("15-intervencion-local")
+
+
+class DashboardBrowser(BrowserFixture):
     def test_overview_active_and_terminal_keyboard_mobile(self):
         app = self.app
         self.dashboard()
@@ -132,25 +185,7 @@ class DashboardBrowser(unittest.TestCase):
         self.expect(self.page.get_by_text("El trabajo cambió. Revisa el contexto actualizado.")).to_be_visible()
         self.expect(self.page.get_by_role("checkbox")).not_to_be_checked()
         self.capture("05-pregunta-conflicto")
-        idempotency_keys = []
-
-        def lose_first_response(route):
-            if route.request.method != "POST":
-                route.continue_()
-                return
-            idempotency_keys.append(route.request.headers["idempotency-key"])
-            if len(idempotency_keys) == 1:
-                route.fetch()
-                route.abort()
-            else:
-                route.continue_()
-
-        self.page.route("**/actions", lose_first_response)
-        self.decision("Para Ana")
-        self.page.get_by_role("button", name="Reintentar el mismo envío").click()
-        self.accepted()
-        self.assertEqual(idempotency_keys[0], idempotency_keys[1])
-        self.page.unroute("**/actions", lose_first_response)
+        self.retry_after_lost_response("Para Ana")
         self.assertEqual(app.apply_pending(), 0)
         self.applied("Planificación")
         self.capture("06-respuesta-aplicada")

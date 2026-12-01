@@ -34,6 +34,45 @@ curl -fsS 'http://127.0.0.1:8780/v1/jobs'
 
 Selecciona el UID y GID con lectura de los datos. Si la instalación mantiene la evidencia privada al UID del controlador, usa ese UID con los montajes de solo lectura. El observador monta el archivo TOML y el directorio de estado, incluidos los archivos auxiliares de SQLite, en solo lectura. El sistema de archivos del contenedor también se monta en solo lectura. El manifiesto prescinde de los directorios de trabajo, el socket Docker, los secretos de proveedores y el token de GitHub. Conserva el estado activo de la instalación como origen de las consultas.
 
+### Intervenciones en Docker
+
+El Compose base arranca con `--read-only` y admite el registro reducido o el TOML completo de la instalación. Para intervenir, usa el TOML completo de la instalación con los perfiles que referencia, el mismo directorio de estado y la misma ruta absoluta de trabajos del controlador. Prepara la imagen local del controlador con la versión del observador que quieres ejecutar. El proceso de observación necesita un `GH_TOKEN` de lectura que cubra las issues, PR y referencias de los repositorios configurados.
+
+Con `enabled = true` y `require_authentication = false`, arranca así.
+
+```bash
+export MASF_OBSERVER_CONFIG_DIR=/ruta/privada/configuracion
+export MASF_OBSERVER_CONFIG_NAME=pilot.toml
+export MASF_OBSERVER_CONFIG="$MASF_OBSERVER_CONFIG_DIR/$MASF_OBSERVER_CONFIG_NAME"
+export MASF_STATE_DIR=/ruta/de/estado/masf MASF_JOBS_DIR=/ruta/privada/jobs
+export MASF_UID="$(id -u)" MASF_GID="$(id -g)"
+# Proporciona GH_TOKEN en el entorno privado de este proceso.
+observer=(docker compose --env-file /dev/null -p masf-observation
+          -f examples/docker/observer.yaml -f examples/docker/observer-actions.yaml)
+"${observer[@]}" config --quiet
+"${observer[@]}" up -d --force-recreate observer
+```
+
+El override de acciones lee la configuración y sus perfiles relativos desde `/etc/masf-installation`, monta los trabajos para lectura y da escritura al estado compartido para registrar decisiones en SQLite. Reserva el directorio de configuración para el TOML y sus perfiles aprobados. Conserva las credenciales de proveedores y el archivo privado de operador fuera de ese directorio. El observador conserva la raíz de solo lectura y la escucha en loopback. El socket Docker y las credenciales de proveedores se gestionan fuera del observador. Abre `http://127.0.0.1:8765/dashboard/` en el host, o usa el puerto configurado.
+
+Para exigir autenticación, cambia `require_authentication` a `true`, prepara el [archivo de operador](dashboard.md#exigir-autenticación) con permisos `0600` y añade el override que lo monta en solo lectura y lo pasa a `--actions-token-file`.
+
+```bash
+export MASF_OBSERVER_TOKEN_FILE=/ruta/privada/dashboard-operator.json
+observer+=(-f examples/docker/observer-authentication.yaml)
+"${observer[@]}" config --quiet
+"${observer[@]}" up -d --force-recreate observer
+```
+
+Para volver a solo observación, recrea el servicio con el Compose base y sin los overrides de intervención. Mantén activo el controlador habitual en todos los modos.
+
+En un Engine Linux aprobado, la siguiente aceptación usa una imagen local ya preparada, un estado temporal y credenciales de prueba. Comprueba el Compose efectivo, los montajes y los privilegios de cada modo, la respuesta HTTP por loopback y que el puerto no escucha en otra dirección. La prueba de perfil PostgreSQL se ejecuta por separado. [Aislamiento de perfiles](docker.md#probar-el-perfil-sin-instalar-masf).
+
+```bash
+MASF_TEST_ENGINE=1 MASF_TEST_OBSERVER_IMAGE=masf-controller:pilot \
+  python3 -m unittest tests.test_observation_api.ObserverEngine -v
+```
+
 ## Recursos y respuestas
 
 Usa `GET` y `HEAD` con `Host: 127.0.0.1` o `Host: localhost`, con el puerto cuando corresponda. `HEAD` devuelve los encabezados del mismo recurso sin cuerpo. Las respuestas tienen tipo `application/json` y `Cache-Control: no-store`. Los recursos de colección aceptan `limit` (por defecto 50, máximo 100) y `offset` (por defecto 0). Los filtros exactos se combinan entre sí.
@@ -112,9 +151,9 @@ Consulta los [contratos de evidencia de etapa y CI](especificacion.md) y la [ace
 
 ## API autenticada de acciones v1
 
-El modo nativo con `--actions-token-file` añade `GET`, `HEAD` y `POST` en `/v1/jobs/{repo_id}/{issue}/actions` y `GET` y `HEAD` en `/v1/jobs/{repo_id}/{issue}/actions/{id}`. El detalle del trabajo indica su disponibilidad en `actions_enabled`. Las credenciales, el arranque y la aceptación están en la [guía del dashboard](dashboard.md).
+Los modos de intervención añaden `GET`, `HEAD` y `POST` en `/v1/jobs/{repo_id}/{issue}/actions` y `GET` y `HEAD` en `/v1/jobs/{repo_id}/{issue}/actions/{id}`. El detalle del trabajo indica su disponibilidad en `actions_enabled` y el modo efectivo en `actions_mode` (`disabled`, `local` o `authenticated`). Las credenciales, el arranque y la aceptación están en la [guía del dashboard](dashboard.md).
 
-Las acciones exigen `Authorization: Bearer TOKEN` y el permiso `intervene`. El servidor valida el host local, el origen cuando está presente y los metadatos de navegación. El `GET` de acciones devuelve la revisión opaca, el operador, el estado, la causa, el SHA candidato, la etapa de reanudación, el número de copias compatibles y las acciones permitidas. Si existe una decisión en espera, `pending` indica que el trabajo tiene un envío pendiente y `pending_receipt` muestra su recibo al operador que lo envió. Cada acción incluye `kind` y `resume_state`, con parámetros y contexto según corresponda. El contexto protegido contiene los archivos exactos y un resumen de cambios. El campo `build_timeout` informa de la etapa, el plazo agotado y las rondas consumidas y autorizadas. Las opciones de recuperación incluyen referencias opacas a las copias compatibles del propio trabajo. Para un conflicto de base devuelve el candidato, la base registrada, las rutas, el prefijo de referencia local y los commits válidos si existen. El detalle del trabajo expone el estado y el historial de recuperación en `recovery`, con consumo, límite, construcciones, etapa y próximo intento.
+En modo autenticado, todas las rutas de acciones exigen `Authorization: Bearer TOKEN` y el permiso `intervene`. En modo local se puede omitir esa cabecera. En ambos modos, el servidor valida el host local, el origen cuando está presente y los metadatos de navegación. El `GET` de acciones devuelve la revisión opaca, el operador, el estado, la causa, el SHA candidato, la etapa de reanudación, el número de copias compatibles y las acciones permitidas. Si existe una decisión en espera, `pending` indica que el trabajo tiene un envío pendiente y `pending_receipt` muestra su recibo al operador que lo envió. Cada acción incluye `kind` y `resume_state`, con parámetros y contexto según corresponda. El contexto protegido contiene los archivos exactos y un resumen de cambios. El campo `build_timeout` informa de la etapa, el plazo agotado y las rondas consumidas y autorizadas. Las opciones de recuperación incluyen referencias opacas a las copias compatibles del propio trabajo. Para un conflicto de base devuelve el candidato, la base registrada, las rutas, el prefijo de referencia local y los commits válidos si existen. El detalle del trabajo expone el estado y el historial de recuperación en `recovery`, con consumo, límite, construcciones, etapa y próximo intento.
 
 El `POST` exige `Content-Type: application/json` y una cabecera `Idempotency-Key` de 16 a 128 caracteres alfanuméricos, guiones o guiones bajos. Este ejemplo usa la revisión devuelta por el servicio.
 
@@ -138,7 +177,7 @@ El `POST` exige `Content-Type: application/json` y una cabecera `Idempotency-Key
 
 Cuando hay una petición de integración, el `GET` de acciones devuelve `merge_intervention`. `retry_merge_review` vuelve a `pr_open`, descarta la evaluación y la autorización registradas y reanuda la observación antes de una nueva evaluación. `record_manual_merge` se ofrece con el `binding` de la petición cuando aún no hay una decisión manual registrada. Al aplicarla, el controlador revalida el PR, las referencias, el alcance y la política y registra el operador, el motivo enviado en `evidence` y el `binding` en el historial. El trabajo permanece en `needs_input` para que el operador integre el PR en GitHub con las revisiones autorizadas. Un cambio posterior de base, head, alcance o política invalida esa autorización.
 
-El POST devuelve HTTP 202 al persistir la aceptación. El recibo en `data` incluye `id`, `operator`, `kind`, `status`, `accepted_at`, `revision`, `origin`, `repo_id`, `number` y `resume_state`. El GET del recibo devuelve HTTP 200 y exige la credencial del operador que lo envió.
+El POST devuelve HTTP 202 al persistir la aceptación. El recibo en `data` incluye `id`, `operator`, `kind`, `status`, `accepted_at`, `revision`, `origin`, `repo_id`, `number` y `resume_state`. El GET devuelve HTTP 200 para recibos del trabajo y de la identidad que los envió. Una intervención local registra `operator: "Operador local"` y `origin: "api_local_unauthenticated"` en el recibo y en la cronología. La identidad local y la autenticada tienen accesos a recibos independientes, incluso si comparten etiqueta.
 
 | `status` | Significado |
 | --- | --- |

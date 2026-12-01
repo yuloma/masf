@@ -1,4 +1,4 @@
-"""Loopback HTTP access to evidence and optionally to authenticated decisions."""
+"""Loopback HTTP access to evidence and optional operator decisions."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl
 from . import ci, recovery
 from . import observation_data as public
 from .actions import ActionError, Actions
-from .config import ConfigError
+from .config import ConfigError, required, table
 from .evidence import digest
 from .queue import connect, decision_details, revision, revision_event
 
@@ -63,9 +63,41 @@ def port(value):
     raise argparse.ArgumentTypeError("se requiere un puerto entre 1 y 65535")
 
 
-def registry(path):
-    with path.open("rb") as source:
-        cfg = tomllib.load(source)
+def read_registry(path):
+    try:
+        with path.open("rb") as source:
+            return tomllib.load(source)
+    except (OSError, ValueError):
+        raise ConfigError("No se pudo leer el TOML de observación") from None
+
+
+def action_mode(cfg, token_file, *, read_only=False):
+    observer = table(cfg.get("observer", {}), "observer")
+    required(set(observer) <= {"actions"}, "observer", "opción desconocida")
+    field = "observer.actions"
+    settings = table(observer.get("actions", {}), field)
+    required(set(settings) <= {"enabled", "require_authentication"}, field, "opción desconocida")
+    has_token = token_file is not None
+    enabled = settings.get("enabled", has_token)
+    authenticated = settings.get("require_authentication", True)
+    required(type(enabled) is bool, field + ".enabled", "se requiere un booleano")
+    required(type(authenticated) is bool, field + ".require_authentication", "se requiere un booleano")
+    if read_only:
+        required(not has_token, "observe-api", "--read-only es incompatible con --actions-token-file")
+        return "disabled"
+    if has_token:
+        required(enabled, field + ".enabled", "--actions-token-file requiere acciones habilitadas")
+        required(authenticated, field + ".require_authentication",
+                 "--actions-token-file es incompatible con la autenticación desactivada")
+    if not enabled:
+        return "disabled"
+    if not authenticated:
+        return "local"
+    required(has_token, field, "las acciones autenticadas requieren --actions-token-file")
+    return "authenticated"
+
+
+def registry(cfg):
     repos = cfg.get("repositories")
     service = cfg.get("service")
     if (type(cfg.get("version")) is not int or cfg["version"] != 1
@@ -313,7 +345,7 @@ def activity(raw, record):
 class View:
     def __init__(self, db, root, config):
         self.db, self.root = db, root
-        self.repos, self.cfg = registry(config)
+        self.repos, self.cfg = registry(read_registry(config))
         self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "jobs" not in self.tables:
             raise sqlite3.OperationalError("queue schema unavailable")
@@ -716,7 +748,8 @@ class ObservationHandler(BaseHTTPRequestHandler):
             with closing(connect_readonly(self.server.root)) as db:
                 payload = View(db, self.server.root, self.server.config).dispatch(segments[2:], Query(query))
             if len(segments) == 5 and segments[2] == "jobs":
-                payload["data"]["actions_enabled"] = self.server.actions is not None
+                payload["data"].update(actions_enabled=self.server.actions is not None,
+                                       actions_mode=self.server.actions_mode)
             self.respond(200, payload, head=head)
         except (RequestError, ActionError) as exc:
             self.respond(exc.status, {"error": {"code": exc.code, "message": exc.message}}, head=head)
@@ -784,23 +817,25 @@ class ObservationHandler(BaseHTTPRequestHandler):
 
 
 class ObservationServer(ThreadingHTTPServer):
-    def __init__(self, root, config, listen_port, actions_token_file=None):
+    def __init__(self, root, config, listen_port, actions_token_file=None, *, read_only=False):
         self.root, self.config = root, config
-        self.actions = Actions(root, config, actions_token_file) if actions_token_file is not None else None
+        cfg = read_registry(config)
+        registry(cfg)
+        self.actions_mode = action_mode(cfg, actions_token_file, read_only=read_only)
+        try:
+            with closing(connect_readonly(root)) as db:
+                db.execute("SELECT repo_id FROM jobs LIMIT 1")
+        except sqlite3.Error as exc:
+            raise ConfigError("La cola de observación debe existir y permitir lectura") from exc
+        self.actions = None if self.actions_mode == "disabled" else Actions(root, config, actions_token_file)
         if self.actions is not None:
             with closing(connect(root)):
                 pass
         super().__init__(("127.0.0.1", listen_port), ObservationHandler)
 
 
-def serve(root, config, listen_port, actions_token_file=None):
-    registry(config)
-    try:
-        with closing(connect_readonly(root)) as db:
-            db.execute("SELECT repo_id FROM jobs LIMIT 1")
-    except sqlite3.Error as exc:
-        raise ConfigError("La cola de observación debe existir y permitir lectura") from exc
-    with ObservationServer(root, config, listen_port, actions_token_file) as server:
+def serve(root, config, listen_port, actions_token_file=None, *, read_only=False):
+    with ObservationServer(root, config, listen_port, actions_token_file, read_only=read_only) as server:
         print(f"MASF observe-api activo en http://127.0.0.1:{server.server_port}/v1", flush=True)
         try:
             server.serve_forever()

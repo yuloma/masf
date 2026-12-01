@@ -415,6 +415,13 @@ Pendiente de una ejecución autorizada del piloto. Registra la política externa
 
 ## Validación de ub-mode durante el desarrollo
 
+**Registro histórico.** Las pruebas de controles centralizados descritas en esta
+sección pertenecen a la integración anterior, retirada al limitar ub-mode a
+instrucciones de desarrollo. Sus informes se conservan. La versión vigente usa
+únicamente los checks y el CI de cada aplicación y no requiere las imágenes,
+adaptadores ni comandos de `tools/ub-mode` citados en estas observaciones.
+[Contrato y aceptación actuales](implementacion.md#instrucciones-ub-mode-y-comprobaciones-de-cada-aplicación).
+
 Las pruebas de adaptadores usan simulaciones de Codex, Cursor y Claude Code con
 una skill fixture. Las pruebas del controlador usan repositorios Git temporales,
 un proveedor de prueba y respuestas simuladas de GitHub y de las herramientas.

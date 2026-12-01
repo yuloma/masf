@@ -7,8 +7,7 @@ import threading
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
-from masf import checks, cli, providers, queue, ub_checks, ub_mode, worker
-from masf.evidence import digest, write_artifact
+from masf import checks, cli, providers, queue, ub_mode, worker
 from tests.fixtures.ub_mode import DECLARATION, TEST_COMMIT, observe_delivery, write_bundle
 from masf.system import command
 
@@ -102,14 +101,6 @@ def verify(repo, config, workspace, sha, folder, owner, timeout, *, guard=None, 
         "passed": True,
         "commands": [{"argv": argv, "code": 0, "log": output}],
     }
-    if quality := options.get("quality"):
-        selection, preflight = quality
-        assert not preflight and not selection["changed"] and not selection["unsupported"]
-        report = ub_checks.run({}, selection, None, None)
-        folder.mkdir()
-        write_artifact(folder / "ub-mode.json", report)
-        record["ub_mode"] = {"status": report["status"], "configuration": digest({}),
-                             "artifact": f"{folder.name}/ub-mode.json"}
     return record
 
 

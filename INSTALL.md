@@ -60,27 +60,31 @@ de desplegarlo. Conserva el paquete anterior mientras existan trabajos
 reanudables que requieran su revisión. Si uno queda bloqueado por identidad
 incompatible, restaura esa versión y usa `resume`.
 
-Antes de admitir cambios de Python, configura `[repositories.ub_mode]` con
-una imagen aprobada que incluya el adaptador y sus herramientas fijadas. El
-comando de pruebas y la ruta del ejecutable pertenecen al registro privado del
-operador. Si falta el perfil o el adaptador y hay Python aplicable, el trabajo
-se bloquea con un diagnóstico; los controles no se desactivan automáticamente.
+ub-mode se entrega como instrucciones de desarrollo a los agentes de cualquier
+lenguaje. No requiere instalar un adaptador ni configurar herramientas centrales.
+Cada repositorio conserva sus comandos de `setup`, `checks` y CI, con las
+herramientas y dependencias que haya aprobado la propia aplicación. Por ejemplo,
+un proyecto PHP puede ejecutar PHPUnit y su analizador, y uno Python su suite
+y su linter, sin que MASF añada otros controles por usar la skill.
 
-En un candidato mixto se ejecutan los controles sobre Python y se registran las
-rutas de otros lenguajes como no evaluadas por falta de herramienta. Esas rutas
-no impiden analizar Python ni ocultan sus hallazgos o errores técnicos. Si solo
-hay código sin soporte, el resultado es `not_applicable`, con sus rutas visibles,
-sin atribuirle una aprobación de calidad. Los checks ordinarios, CI, revisión,
-protecciones y entrega de la skill siguen activos para todo el trabajo.
+La tabla heredada `[repositories.ub_mode]` se acepta para facilitar la migración,
+pero se descarta al cargar el registro y no ejecuta comandos. Elimínala del TOML;
+si alguna de sus herramientas forma parte de las comprobaciones deseadas de la
+aplicación, incorpórala explícitamente a `checks` con sus dependencias preparadas
+en el entorno del proyecto. `doctor` comprueba el registro, el Engine y las CLIs,
+sin exigir Crapper, Dryer, Mutator ni un adaptador de lenguaje.
 
-Ejecuta `masf doctor` para probar la disponibilidad del entorno configurado.
-Para Python, prepara la imagen con la receta local de `tools/ub-mode` y ejecuta
-el fixture en runner y Compose antes de habilitar el repositorio. Tras corregir
-el registro de un trabajo bloqueado, reanuda el mismo candidato sin repetir la
-construcción:
+Los trabajos con la adaptación v1 conocida adoptan la adaptación v2 de
+instrucciones para los intentos siguientes y conservan la identidad anterior en
+su historial. No se alteran los intentos ya registrados. La reanudación de un
+candidato bloqueado por los antiguos controles ejecuta únicamente sus checks de
+aplicación y una revisión nueva sobre el mismo SHA. No exige otra construcción
+por la retirada de esos controles. Los recursos manipulados o las identidades
+no reconocidas siguen rechazándose.
+
+Después de desplegar esta versión, reanuda el trabajo con una evidencia clara:
 
 ```bash
 masf --config /ruta/privada/pilot.toml resume yuloma/masf#50 \
-  --evidence 'Adaptador Python preparado y verificado'
+  --evidence 'ub-mode actualizado a instrucciones; checks propios del proyecto'
 ```
-[Contrato del adaptador de controles](docs/implementacion.md#adaptador-de-controles-de-ub-mode).

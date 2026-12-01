@@ -311,13 +311,12 @@ class ObservationAPI(unittest.TestCase):
         check_path = "a" * 32 + "/checks.json"
         control_path = "a" * 32 + "/ub-mode.json"
         report = {"sha": NEW_HEAD, "passed": True, "commands": [{"code": 0, "argv": ["check", "private-arg"]}],
-                  "ub_mode": {"status": "passed", "paths": 1, "artifact": control_path,
-                              "unsupported_paths": ["app.js"]}}
+                  "ub_mode": {"status": "passed", "paths": 1, "artifact": control_path}}
         checks_folder = self.evidence_folder() / ("a" * 32)
         checks_folder.mkdir()
         (checks_folder / "checks.json").write_text(json.dumps(report))
         (checks_folder / "ub-mode.json").write_text(json.dumps({
-            "scope": {"candidate": NEW_HEAD, "changed": ["app.py"], "unsupported": ["app.js"]},
+            "scope": {"candidate": NEW_HEAD, "changed": ["app.py"]},
             "status": "passed", "report": "private-control-detail",
         }))
         local = self.stage("local", "checks", executor="masf", provider=None, execution_id=None,
@@ -332,7 +331,6 @@ class ObservationAPI(unittest.TestCase):
         self.assertEqual(waiting["intervention"]["questions"], [{"attempt_id": "question", "text": "¿Continuar?"}])
         self.assertTrue(waiting["intervention"]["pending"])
         self.assertEqual(waiting["checks"]["sha"], NEW_HEAD)
-        self.assertEqual(waiting["checks"]["ub_mode"]["unsupported_paths"], ["app.js"])
         issue = {
             "title": "Tarea", "body": "Alcance", "state": "open", "labels": [{"name": "ready"}],
         }
@@ -376,7 +374,6 @@ class ObservationAPI(unittest.TestCase):
         control = self.get(JOB + "/artifacts/" + control_ref)["data"]
         self.assertEqual(control["kind"], "ub_mode")
         self.assertEqual(control["content"]["scope"]["changed"], ["app.py"])
-        self.assertEqual(control["content"]["scope"]["unsupported"], ["app.js"])
         self.assertNotIn("private-", json.dumps([artifact, control, events]))
 
         current = json.loads(self.db.execute("SELECT data FROM jobs WHERE number=10").fetchone()["data"])

@@ -264,35 +264,21 @@ El trabajo fija la identidad del recurso y de la adaptación antes de implementa
 Un checkpoint anterior solo puede reutilizar su resultado si coinciden el SHA
 de entrada, el contexto de trabajo, la identidad fijada y la evidencia de entrega
 y una declaración válida según el contrato estructurado. Los registros
-históricos conservan la evidencia existente. Si se reanuda un candidato
-pendiente de publicar con checks que carecen de la evidencia de ub-mode, el
-controlador vuelve a comprobar el mismo SHA y somete el resultado a revisión.
+históricos conservan la evidencia existente.
 
-Los controles se aplican al código del ámbito configurado, Python por defecto.
-Un candidato mixto conserva los controles sobre Python y registra los otros
-lenguajes en `unsupported_paths` como no evaluados por falta de herramienta.
-Estas rutas no ocultan hallazgos ni errores del código aplicable. Si no hay
-código aplicable, el resultado es `not_applicable` sin invocar herramientas.
-La ausencia del perfil o del adaptador ante código Python sigue siendo un
-error bloqueante. No se admite `disabled` como evidencia de checks vigentes.
-Los checks ordinarios, CI, revisión y protecciones conservan su efecto sobre
-el trabajo completo. Las entradas Git no regulares siguen bloqueando.
+ub-mode aporta exclusivamente instrucciones de desarrollo. MASF ejecuta las
+comprobaciones aprobadas de cada aplicación mediante `setup`, `checks` y su CI,
+con independencia del lenguaje. No instala ni exige Crapper, Dryer, Mutator,
+adaptadores por lenguaje ni umbrales de calidad centrales. La adaptación v2
+explica que las herramientas citadas por upstream solo se ejecutan si pertenecen
+a las comprobaciones del proyecto. La entrega observada y la activación declarada
+se registran por separado de los resultados de esas comprobaciones.
 
-Los controles del candidato usan el diff acumulado entre base y candidato en el
-almacén Git y registran también el SHA de entrada al intento. Se envían rutas
-explícitas, rangos de líneas e identificadores de blob al entorno de
-comprobación. El adaptador Python comprueba que los archivos analizados
-corresponden al candidato. Altas y archivos que
-entran en el ámbito se evalúan completos. Un renombrado de contenido idéntico
-dentro del mismo ámbito solo cambia la ruta de comparación. Se registran las
-eliminaciones sin analizar archivos ausentes. Dryer compara con el resto del
-código del ámbito y distingue deuda que queda fuera de los rangos modificados.
-CRAP debe ser menor que 10 con cobertura válida. Las duplicaciones desde 0,8 y
-los sitios de mutación supervivientes o sin cubrir bloquean la aprobación, salvo
-las equivalencias registradas por el operador. Un ámbito sin código aplicable y
-un fallo técnico tienen estados propios. Las rutas de lenguajes fuera del
-perfil se registran como no evaluadas.
-El adaptador Python usa el comando de pruebas aprobado con cobertura medida en
-una copia privada y ejecuta cada mutante en una copia independiente. Los
-informes registran la identidad efectiva de las herramientas y del parser,
-junto al alcance y los resultados de cada control.
+La tabla heredada `repositories.ub_mode` se descarta tras comprobar que es una
+tabla. La identidad v1 conocida se puede migrar a v2 si coincide el upstream
+verificado; se conserva el historial sin atribuir instrucciones nuevas a intentos
+antiguos. El resto de identidades incompatibles y los recursos manipulados
+siguen rechazándose. Si los checks guardados incluyen controles centrales de una
+versión anterior, el controlador repite solo los checks de la aplicación sobre
+el mismo candidato e invalida la revisión anterior. Un fallo propio del proyecto
+sigue exigiendo reparación o intervención según su clasificación.

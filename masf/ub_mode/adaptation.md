@@ -17,9 +17,17 @@ limitación y la comprobación aprobada que podrá ejecutarse en checks. Declara
 explícitamente cuando TDD no corresponda y da el motivo. Registra resultados
 observables y decisiones breves. Omite razonamiento privado y datos sensibles.
 
-Los checks aprobados del proyecto conservan su función. MASF decide el ámbito
-con los SHA, ejecuta los controles preparados fuera del agente y devuelve sus
-hallazgos. El agente no instala herramientas remotas, levanta infraestructura
-privilegiada, ejecuta controles con Git sobre la copia exportada ni se concede
-excepciones. Plan identifica obligaciones y revisión contrasta evidencia, ambos
-en solo lectura.
+ub-mode aporta instrucciones de desarrollo para cualquier lenguaje. Las
+comprobaciones pertenecen a cada aplicación: usa sus instrucciones, su entorno
+y sus comandos aprobados de setup, checks y CI. Las referencias upstream a
+Crapper, Dryer, Mutator y sus umbrales son orientaciones; solo se ejecutan si
+el proyecto los incluye en sus comprobaciones aprobadas. No añadas dependencias,
+herramientas, umbrales ni requisitos de aprobación por el mero uso de ub-mode.
+Si una comprobación del proyecto no puede ejecutarse, registra el motivo y la
+verificación pendiente sin atribuirle un resultado aprobado.
+
+El agente no instala herramientas remotas, levanta infraestructura privilegiada
+ni amplía permisos para aplicar la skill. MASF ejecuta exclusivamente los
+comandos aprobados de cada aplicación fuera del agente y conserva sus fallos,
+la revisión y las protecciones. Plan identifica obligaciones y revisión
+contrasta evidencia, ambos en solo lectura.

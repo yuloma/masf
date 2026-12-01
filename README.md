@@ -4,6 +4,8 @@ Multi Agent Software Factory
 
 MASF es una fábrica de software que se instala una vez y mantiene los repositorios de GitHub que el operador registra. Al encontrar una issue abierta con la etiqueta configurada, prepara un entorno para esa tarea, ejecuta los agentes elegidos, comprueba el cambio y entrega un pull request en borrador para revisión humana.
 
+Los agentes reciben ub-mode como instrucciones de desarrollo para cualquier lenguaje. Cada aplicación conserva sus comprobaciones, configuradas mediante `setup`, `checks` y su CI existente. La skill no añade herramientas, umbrales ni requisitos de aprobación centrales. [Contrato y aceptación](docs/implementacion.md#instrucciones-ub-mode-y-comprobaciones-de-cada-aplicación).
+
 ## Instalar con un prompt
 
 Abre Codex, Cursor o Claude Code con acceso a una terminal en la máquina Linux donde quieres alojar MASF. Pega este prompt.

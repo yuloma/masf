@@ -109,7 +109,11 @@ function route(options = {}) {
 }
 
 function anchor(text, href) {
-  return node("a", text, { href });
+  const url = new URL(href, location.href);
+  const external = ["http:", "https:"].includes(url.protocol) && url.origin !== location.origin;
+  return node("a", text, { href, ...(external && {
+    target: "_blank", rel: "noopener noreferrer", title: "Se abre en una pestaña nueva",
+  }) });
 }
 
 function github(text, href) {
@@ -472,16 +476,15 @@ function stageColumn(column, jobs) {
 }
 
 function jobBoard(buckets) {
-  const active = columns.filter(column => !["done", "queued"].includes(column.key) && buckets.get(column.key).length);
-  const empty = columns.filter(column => column.key !== "done" && column.key !== "other"
-    && !buckets.get(column.key).length);
+  const stages = columns.filter(column => !["done", "queued", "other"].includes(column.key));
+  const queued = columns.find(column => column.key === "queued");
   return node("div", [
-    active.length ? node("div", active.map(column => stageColumn(column, buckets.get(column.key))), {
-      class: "board-lanes lanes-" + Math.min(active.length, 4),
-    }) : null,
+    node("div", stages.map(column => stageColumn(column, buckets.get(column.key))), { class: "board-lanes" }),
+    buckets.get("other").length
+      ? stageColumn(columns.find(column => column.key === "other"), buckets.get("other")) : null,
     buckets.get("queued").length
-      ? stageColumn(columns.find(column => column.key === "queued"), buckets.get("queued")) : null,
-    empty.length ? node("div", empty.map(column => stageColumn(column, [])), { class: "idle-stages" }) : null,
+      ? stageColumn(queued, buckets.get("queued"))
+      : node("div", stageColumn(queued, []), { class: "idle-stages" }),
     stageColumn(columns.find(column => column.key === "done"), buckets.get("done")),
   ], { class: "board" });
 }

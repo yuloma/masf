@@ -134,7 +134,7 @@ class ReadOnlyDashboardBrowser(BrowserFixture):
 
 
 class DashboardBrowser(BrowserFixture):
-    def test_board_keeps_active_work_above_a_compact_expandable_history(self):
+    def test_board_uses_full_width_columns_and_expandable_history(self):
         app = self.app
         slug = app.job["slug"]
         rows = [(123, 51, slug, "pr_open", json.dumps({
@@ -156,10 +156,24 @@ class DashboardBrowser(BrowserFixture):
         self.expect(active).not_to_contain_text("Desconocido")
         self.expect(active).not_to_contain_text("Sin hora de inicio")
         self.assertLess(self.page.locator("main").bounding_box()["height"], 850)
-        self.assertGreater(active.bounding_box()["width"], 1000)
+        self.assertLess(active.bounding_box()["width"], 400)
+        self.assertGreater(active.bounding_box()["width"], 300)
+        lanes = self.page.locator(".board-lanes > .board-column")
+        self.expect(lanes).to_have_count(4)
+        self.assertEqual(lanes.nth(0).bounding_box()["y"], active.bounding_box()["y"])
         self.capture("26-tablero-un-activo-1440")
+        self.page.set_viewport_size({"width": 1920, "height": 1080})
+        bounds = self.page.locator("main").bounding_box()
+        self.assertLessEqual(bounds["x"], 20)
+        self.assertGreaterEqual(bounds["width"], 1880)
+        self.assertLess(active.bounding_box()["width"], 500)
+        self.capture("29-tablero-ancho-completo-1920")
+        self.page.set_viewport_size({"width": 820, "height": 1180})
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.assertEqual(self.page.evaluate("getComputedStyle(document.querySelector('.board-lanes')).gridTemplateColumns.split(' ').length"), 2)
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.assertLess(active.bounding_box()["y"], lanes.nth(0).bounding_box()["y"])
         self.capture("27-tablero-un-activo-390")
         summary = history.locator("summary")
         summary.focus()
@@ -184,6 +198,37 @@ class DashboardBrowser(BrowserFixture):
         self.dashboard("?q=Mejora+histórica+20")
         self.expect(history).to_have_attribute("open", "")
         self.expect(history.locator(".job-title")).to_have_count(1)
+
+    def test_external_links_open_a_new_tab_while_internal_navigation_stays_local(self):
+        app = self.app
+        app.open_ci_pr()
+        app.snapshot_ci("completed", "failure")
+        self.dashboard("?view=pulls")
+        self.page.context.route("https://github.com/**", lambda route: route.fulfill(
+            status=200, content_type="text/html", body="<title>GitHub de prueba</title>"))
+        external = self.page.get_by_role("link", name="PR en GitHub", exact=True)
+        self.expect(external).to_have_attribute("target", "_blank")
+        source_url = self.page.url
+        with self.page.expect_popup() as opened:
+            external.click()
+        popup = opened.value
+        popup.wait_for_load_state()
+        self.assertTrue(popup.url.startswith("https://github.com/"))
+        self.assertTrue(popup.evaluate("window.opener === null"))
+        self.assertEqual(self.page.url, source_url)
+        popup.close()
+        self.page.locator('.pull-list a[href*="pull="]').click()
+        self.expect(self.page.get_by_role("heading", name="Estado de CI", exact=True)).to_be_visible()
+        for path in ("", "?view=pulls", "?job=123/1", "?pull=123/3"):
+            self.page.goto(self.origin + "/dashboard/" + path)
+            self.expect(self.page.locator("#main")).to_have_attribute("aria-busy", "false")
+            links = self.page.locator('a[href^="https://"]')
+            self.assertGreater(links.count(), 0)
+            for link in links.all():
+                self.expect(link).to_have_attribute("target", "_blank")
+                self.assertEqual(set(link.get_attribute("rel").split()), {"noopener", "noreferrer"})
+            for link in self.page.locator('a[href^="/"], a[href^="#"]').all():
+                self.assertIsNone(link.get_attribute("target"))
 
     def test_board_projects_the_complete_queue_and_preserves_filters(self):
         app = self.app

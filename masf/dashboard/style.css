@@ -41,7 +41,7 @@ button:disabled, fieldset:disabled { color: var(--muted); cursor: not-allowed; }
 .skip { position: absolute; top: -6rem; left: 1rem; background: var(--surface); padding: .6rem; z-index: 1; }
 .skip:focus { top: .5rem; }
 
-.wrap { width: min(94rem, calc(100% - 3.5rem)); margin-inline: auto; }
+.wrap { width: calc(100% - 2rem); margin-inline: auto; }
 .masthead { background: var(--surface); border-bottom: 1px solid var(--line); }
 .header-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 1.75rem; min-height: 4rem; }
 .brand { display: flex; align-items: center; gap: .75rem; color: var(--ink); text-decoration: none; }
@@ -97,19 +97,15 @@ h3 { font-size: 1rem; }
 .board-lanes {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .8rem; align-items: start;
 }
-.lanes-1 { grid-template-columns: minmax(0, 1fr); }
-.lanes-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.lanes-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.board-lanes > :only-child .card-stack {
-  grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr));
-}
 .idle-stages { display: flex; flex-wrap: wrap; gap: .5rem; }
-.idle-stages .board-column {
+.idle-stages .board-column, .board-lanes > .is-empty {
   display: flex; align-items: baseline; flex: 1 1 13rem; gap: .5rem; padding: .5rem .7rem;
   background: transparent; border-style: dashed;
 }
-.idle-stages .column-header { flex: 1; padding: 0; }
-.idle-stages .column-empty { padding: 0; font-size: .75rem; white-space: nowrap; }
+.idle-stages .column-header, .board-lanes > .is-empty .column-header { flex: 1; padding: 0; }
+.idle-stages .column-empty, .board-lanes > .is-empty .column-empty {
+  padding: 0; font-size: .75rem; white-space: nowrap;
+}
 .board-column {
   --column-accent: var(--muted);
   padding: .65rem;
@@ -233,7 +229,8 @@ summary { color: var(--accent); font-weight: 690; padding: .3rem 0; }
 
 @media (max-width: 66rem) {
   .header-row { display: flex; flex-wrap: wrap; gap: .35rem 1rem; padding-block: .55rem; }
-  .board-lanes { grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr)); }
+  .board-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .board-lanes > .is-empty { order: 1; }
 }
 @media (max-width: 38rem) {
   .wrap { width: calc(100% - 1.5rem); }

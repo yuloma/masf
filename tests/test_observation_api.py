@@ -119,6 +119,15 @@ class ObservationAPI(unittest.TestCase):
                     self.assertEqual(server.actions_mode, expected)
                     self.assertEqual(server.actions is not None, expected != "disabled")
 
+    def test_job_updated_at_comes_from_the_latest_persisted_event(self):
+        self.assertIsNone(self.get(JOB)["data"]["updated_at"])
+        with self.db:
+            self.db.execute("INSERT INTO events(repo_id,number,state,at,detail) VALUES(7,10,'building',?, '{}')",
+                            ("2026-12-02 11:00:00",))
+        self.assertEqual(self.get(JOB)["data"]["updated_at"], "2026-12-02 11:00:00")
+        item = self.get("/v1/jobs")["data"][0]
+        self.assertEqual(item["updated_at"], self.get(JOB)["data"]["updated_at"])
+
     def test_explicit_readonly_start_overrides_local_actions(self):
         self.config.write_text(CONFIG + "\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
         with ObservationServer(self.root, self.config, 0, read_only=True) as server:

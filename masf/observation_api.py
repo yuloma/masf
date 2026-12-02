@@ -454,11 +454,14 @@ class View:
         job = decode(row)
         identity = row["repo_id"], row["number"]
         event_id = None
+        updated_at = None
         revision_id = None
         if "events" in self.tables:
-            event_id = self.db.execute(
-                "SELECT max(id) FROM events WHERE repo_id=? AND number=?", identity,
-            ).fetchone()[0]
+            event = self.db.execute(
+                "SELECT id,at FROM events WHERE repo_id=? AND number=? ORDER BY id DESC LIMIT 1", identity,
+            ).fetchone()
+            if event:
+                event_id, updated_at = event["id"], event["at"]
             revision_id = revision_event(self.db, identity)
         active = None
         latest = None
@@ -532,6 +535,7 @@ class View:
             ),
             "active_attempt": attempt, "last_attempt_id": public.scalar(latest["id"]) if latest else None,
             "last_event_id": event_id,
+            "updated_at": public.scalar(updated_at),
             "revision": revision(job, revision_id),
             "base_sha": public.scalar(job.get("base")), "candidate_sha": public.scalar(job.get("candidate")),
             "published_sha": public.scalar(job.get("published_head")),

@@ -435,7 +435,8 @@ function jobCard(job) {
       ], { class: "meta" }) : null,
       !terminal && attempt?.started_at != null ? node("p",
         ["Inicio del intento activo · ", timeLabel(attempt.started_at)], { class: "meta" })
-        : executing ? node("p", "Sin inicio de intento registrado", { class: "meta" }) : null,
+        : job.updated_at ? node("p", ["Actividad · ", timeLabel(job.updated_at)], { class: "meta" })
+          : executing ? node("p", "Sin inicio de intento registrado", { class: "meta" }) : null,
       node("p", jobCheckSummary(job), { class: "meta" }),
     ], { class: "job-facts" }),
     node("div", [
@@ -457,36 +458,61 @@ function displayedJobs(jobs) {
     || [job.title, job.slug].some(text => String(text ?? "").toLocaleLowerCase("es").includes(query)));
 }
 
-function stageColumn(column, jobs) {
-  const id = "column-" + column.key;
-  const header = node("div", [
-    node("h2", column.title, { id }),
-    node("span", String(jobs.length), { class: "column-count", "aria-label": jobs.length + " trabajos" }),
-  ], { class: "column-header" });
-  const cards = node("ul", jobs.map(jobCard), { class: "card-stack" });
-  const history = column.key === "done";
-  const contents = history && jobs.length ? node("details", [
-    node("summary", [node("span", "Ver historial"),
-      node("span", "Trabajos fusionados, cerrados y cancelados", { class: "meta" })]), cards,
-  ], { id: "completed-jobs", ...((search || jobColumns.get(state) === "done") && { open: "" }) })
-    : jobs.length ? cards : node("p", "Sin trabajos", { class: "column-empty meta" });
-  return node("section", [header, contents], {
-    class: "board-column " + column.key + (!jobs.length ? " is-empty" : ""), "aria-labelledby": id,
+const columnLimits = new Map();
+const columnPageSize = 10;
+
+function newestJobs(jobs) {
+  const activity = job => {
+    const stamp = dateValue(job.updated_at || job.active_attempt?.started_at).getTime();
+    return Number.isFinite(stamp) ? stamp : -Infinity;
+  };
+  return [...jobs].sort((left, right) => {
+    const recent = activity(right) - activity(left);
+    return (Number.isNaN(recent) ? 0 : recent)
+      || (right.last_event_id || 0) - (left.last_event_id || 0)
+      || right.number - left.number || String(left.slug).localeCompare(String(right.slug));
   });
 }
 
+function stageColumn(column, jobs) {
+  const id = "column-" + column.key;
+  const limit = columnLimits.get(column.key) || columnPageSize;
+  const ordered = newestJobs(jobs);
+  const shown = ordered.slice(0, limit);
+  const more = Math.min(columnPageSize, ordered.length - shown.length);
+  const controls = [];
+  if (more) {
+    const expand = node("button", "Ver " + more + " más", {
+      type: "button", name: "more-" + column.key, "aria-controls": id + "-cards",
+    });
+    expand.addEventListener("click", () => { columnLimits.set(column.key, limit + columnPageSize); paint(); });
+    controls.push(expand);
+  }
+  if (shown.length > columnPageSize) {
+    const collapse = node("button", "Mostrar solo 10", {
+      type: "button", name: "less-" + column.key, "aria-controls": id + "-cards",
+    });
+    collapse.addEventListener("click", () => { columnLimits.delete(column.key); paint(); });
+    controls.push(collapse);
+  }
+  return node("section", [
+    node("div", [node("h2", column.title, { id }),
+      node("span", String(jobs.length), { class: "column-count", "aria-label": jobs.length + " trabajos" })],
+    { class: "column-header" }),
+    shown.length ? node("ul", shown.map(jobCard), { class: "card-stack", id: id + "-cards" })
+      : node("p", "Sin trabajos", { class: "column-empty meta" }),
+    jobs.length > columnPageSize ? node("div", [
+      node("p", "Mostrando " + shown.length + " de " + jobs.length, { class: "meta", "aria-live": "polite" }),
+      ...controls,
+    ], { class: "column-controls" }) : null,
+  ], { class: "board-column " + column.key + (!jobs.length ? " is-empty" : ""), "aria-labelledby": id });
+}
+
 function jobBoard(buckets) {
-  const stages = columns.filter(column => !["done", "queued", "other"].includes(column.key));
-  const queued = columns.find(column => column.key === "queued");
-  return node("div", [
-    node("div", stages.map(column => stageColumn(column, buckets.get(column.key))), { class: "board-lanes" }),
-    buckets.get("other").length
-      ? stageColumn(columns.find(column => column.key === "other"), buckets.get("other")) : null,
-    buckets.get("queued").length
-      ? stageColumn(queued, buckets.get("queued"))
-      : node("div", stageColumn(queued, []), { class: "idle-stages" }),
-    stageColumn(columns.find(column => column.key === "done"), buckets.get("done")),
-  ], { class: "board" });
+  const visible = columns.filter(column => column.key !== "other" || buckets.get("other").length);
+  return node("div", visible.map(column => stageColumn(column, buckets.get(column.key))), {
+    class: "board board-lanes",
+  });
 }
 
 function interventionList(jobs) {
@@ -729,11 +755,13 @@ function explanation(record, job) {
   return [
     node("h3", "Resumen del razonamiento"),
     node("p", value(report.summary, label(availability, report.availability))),
-    fields([["Motivo de reintento o bloqueo", report.reason || record.error], ["Procedencia del resumen", report.source]]),
-    report.decisions?.length ? [node("h3", "Decisiones"), textList(report.decisions)] : null,
-    report.criteria?.length ? [node("h3", "Criterios considerados"), textList(report.criteria)] : null,
-    report.evidence?.length ? [node("h3", "Evidencia consultada"),
-      node("ul", report.evidence.map((ref, index) => reference(job, ref, index)))] : null,
+    report.reason || record.error ? node("p", report.reason || record.error, { class: "card-callout" }) : null,
+    report.decisions?.length || report.criteria?.length || report.evidence?.length ? disclosure("Criterios y evidencia consultada", [
+      report.source ? node("p", "Origen · " + report.source, { class: "meta" }) : null,
+      report.decisions?.length ? [node("h3", "Decisiones"), textList(report.decisions)] : null,
+      report.criteria?.length ? [node("h3", "Criterios considerados"), textList(report.criteria)] : null,
+      report.evidence?.length ? node("ul", report.evidence.map((ref, index) => reference(job, ref, index))) : null,
+    ], "attempt-" + record.id + "-evidence") : null,
   ];
 }
 
@@ -788,26 +816,30 @@ function attemptCard(stage, job, previous) {
       node("h3", label(roles, stage.role) + " · " + value(stage.executor)),
       badge(label(statuses, stage.status), stage.status === "active" ? "active" : stage.status === "failed" ? "failed" : ""),
     ], { class: "title-row" }),
-    fields([...identityFields(stage), ["Intento", stage.id], ["Inicio", when(stage.started_at)],
-      ["Fin", when(stage.finished_at)], ["SHA de entrada", sha(stage.input_sha)],
-      ["SHA candidato", sha(stage.candidate_sha)], ["Plazo asignado (s)", stage.configured_timeout_seconds],
-      ...(stage.error_type === "CommandTimeout" ? [["Plazo agotado (s)", stage.timeout_seconds]] : []),
-      ["CI de origen", sha(stage.ci_origin?.sha)], ["CI resultante", sha(stage.ci_result?.sha)]]),
-    stage.ub_mode ? fields([["Revisión de ub-mode", stage.ub_mode.identity?.commit],
-      ["Entrega de ub-mode", stage.ub_mode.delivery?.status],
-      ["Transporte de ub-mode", stage.ub_mode.delivery?.transport],
-      ["Activación declarada de ub-mode", stage.role === "build" ? stage.ub_mode.declared : null]]) : null,
-    attemptChanges(stage, previous),
-    ["checks", "publish"].includes(stage.role) ? fields([["Comandos registrados",
-      (stage.operations?.length ? stage.operations : stage.executables)?.join(", ")]]) : null,
-    stage.role === "checks" ? checkReport(stage.result) : null,
-    stage.result?.question ? fields([["Pregunta", stage.result.question]]) : null,
-    stage.result?.verdict ? fields([["Veredicto", stage.result.verdict]]) : null,
+    node("p", [stage.started_at ? timeLabel(stage.started_at) : "Sin fecha registrada",
+      stage.finished_at ? [" → ", timeLabel(stage.finished_at)] : null], { class: "meta" }),
     explanation(stage, job),
-    node("h3", "Uso comunicado"),
-    measurements.length ? textList(measurements.map(item =>
-      [value(item.name), value(item.value) + " " + value(item.unit), item.kind, item.source].filter(Boolean).join(" · ")))
-      : node("p", label(availability, stage.usage?.availability)),
+    stage.result?.question ? node("p", stage.result.question, { class: "card-callout" }) : null,
+    stage.result?.verdict ? node("p", label(statuses, stage.result.verdict), { class: "meta" }) : null,
+    disclosure("Datos técnicos del intento", [
+      fields([...identityFields(stage), ["Intento", stage.id], ["Inicio", when(stage.started_at)],
+        ["Fin", when(stage.finished_at)], ["SHA de entrada", sha(stage.input_sha)],
+        ["SHA candidato", sha(stage.candidate_sha)], ["Plazo asignado (s)", stage.configured_timeout_seconds],
+        ...(stage.error_type === "CommandTimeout" ? [["Plazo agotado (s)", stage.timeout_seconds]] : []),
+        ["CI de origen", sha(stage.ci_origin?.sha)], ["CI resultante", sha(stage.ci_result?.sha)]]),
+      stage.ub_mode ? fields([["Revisión de ub-mode", stage.ub_mode.identity?.commit],
+        ["Entrega de ub-mode", stage.ub_mode.delivery?.status],
+        ["Transporte de ub-mode", stage.ub_mode.delivery?.transport],
+        ["Activación declarada de ub-mode", stage.role === "build" ? stage.ub_mode.declared : null]]) : null,
+      attemptChanges(stage, previous),
+      ["checks", "publish"].includes(stage.role) ? fields([["Comandos registrados",
+        (stage.operations?.length ? stage.operations : stage.executables)?.join(", ")]]) : null,
+      stage.role === "checks" ? checkReport(stage.result) : null,
+      node("h3", "Uso comunicado"),
+      measurements.length ? textList(measurements.map(item =>
+        [value(item.name), value(item.value) + " " + value(item.unit), item.kind, item.source].filter(Boolean).join(" · ")))
+        : node("p", label(availability, stage.usage?.availability)),
+    ], "attempt-" + stage.id + "-technical"),
   ], { class: "attempt", id: "attempt-" + stage.id });
 }
 
@@ -1144,12 +1176,16 @@ function pullEvent(event) {
 }
 
 function timeline(events) {
-  // Sort across independent streams. Stable sorting preserves source order on ties.
-  const latest = [...events].sort((left, right) => (Number(dateValue(right.at)) || 0) - (Number(dateValue(left.at)) || 0));
+  // Event IDs break timestamp ties deterministically within each stream.
+  const latest = [...events].sort((left, right) => (Number(dateValue(right.at)) || 0) - (Number(dateValue(left.at)) || 0)
+    || String(right.key).localeCompare(String(left.key), "en", { numeric: true }));
+  const rows = items => node("ol", items.map(event => node("li",
+    disclosure(when(event.at) + " · " + event.title, event.content, event.key))), { class: "timeline" });
   return node("section", [
     node("h2", "Cronología"),
-    nonempty(latest.length ? [node("ol", latest.map(event => node("li",
-      disclosure(when(event.at) + " · " + event.title, event.content, event.key))), { class: "timeline" })] : [],
+    nonempty(latest.length ? [rows(latest.slice(0, 5)), latest.length > 5
+      ? disclosure("Ver " + (latest.length - 5) + (latest.length === 6 ? " evento anterior" : " eventos anteriores"),
+        rows(latest.slice(5)), "timeline-older") : null] : [],
       "Todavía no hay eventos registrados."),
   ], { class: "section", id: "timeline", tabindex: "-1" });
 }
@@ -1180,6 +1216,61 @@ function returnLink() {
   return node("a", title, { class: "back", href: route({ view }) });
 }
 
+function foldedPanel(title, children, id, disclosureID = id + "-content") {
+  const panel = section(title, disclosure("Ver detalles", children, disclosureID), "panel folded-panel");
+  panel.id = id;
+  panel.tabIndex = -1;
+  return panel;
+}
+
+function nextAction(job) {
+  if (job.intervention.pending) return job.intervention.reason || "Revisa el contexto y elige una acción para continuar.";
+  if (job.state === "retry_wait") return "El controlador reintentará la etapa en la fecha programada.";
+  if (job.state === "queued") return "El trabajo está esperando una plaza para empezar.";
+  if (job.state === "pr_open") return "El PR está abierto. Consulta el CI y la revisión de integración antes de integrarlo.";
+  if (job.state === "merged") return "El PR se ha integrado. Puedes consultar sus comprobaciones y el historial.";
+  if (["closed", "cancelled"].includes(job.state)) return "Este trabajo ha terminado sin integración. Su evidencia sigue disponible.";
+  return "La fábrica está trabajando. La actividad y los resultados se actualizan automáticamente.";
+}
+
+function jobOverview(job, ci, latest) {
+  const panel = section("Situación actual", [
+    node("p", nextAction(job), { class: "next-action" }),
+    node("div", [
+      section("Estado del trabajo", [badge(label(states, job.state), jobTone(job)),
+        job.stage ? node("p", label(roles, job.stage), { class: "meta" }) : null], "summary-card"),
+      section("Verificación local", node("p", jobCheckSummary(job)), "summary-card"),
+      section("PR y CI", ci ? badge(...ciStatus(ci.pull, job))
+        : node("p", job.pr ? "Sin observación de CI disponible" : "Sin PR vinculado"), "summary-card"),
+    ], { class: "summary-grid" }),
+    fields([
+      ...(job.active_attempt?.provider ? [["Proveedor activo", job.active_attempt.provider]] : []),
+      ...(job.updated_at ? [["Última actividad", timeLabel(job.updated_at)]] : []),
+      ...(job.recovery?.next_at ? [["Próximo intento", timeLabel(job.recovery.next_at)]] : []),
+      ...(latest ? [["Última etapa registrada", label(roles, latest.role)]] : []),
+      ["Rondas", (job.limits?.rounds ?? 0) + " de " + value(job.limits?.build_limit, "límite sin registrar")],
+    ]),
+  ], "panel overview");
+  panel.id = "overview";
+  panel.tabIndex = -1;
+  return panel;
+}
+
+function verificationPanel(job, ci) {
+  const panel = section("Comprobaciones", [
+    section("Última comprobación local", [node("p", jobCheckSummary(job)),
+      job.checks ? disclosure("Ver resultados locales", checkReport(job.checks), "local-check-details") : null], "verification-block"),
+    ci ? section("CI del PR", [
+      badge(...ciStatus(ci.pull, job)),
+      node("p", ["Último sondeo · ", timeLabel(ci.pull.observed_at)], { class: "meta" }),
+      disclosure("CI e historial de SHAs", ciHistory(ci, job), "ci-details"),
+    ], "verification-block") : null,
+  ], "panel verification-panel");
+  panel.id = "verification";
+  panel.tabIndex = -1;
+  return panel;
+}
+
 function jobPage({ job, attempts, events, ci }) {
   const allAttempts = new Map(attempts.map(record => [record.id, record]));
   for (const event of events) {
@@ -1195,7 +1286,13 @@ function jobPage({ job, attempts, events, ci }) {
   const active = recent.find(record => record.id === job.active_attempt?.id);
   const jobEvents = events.map(event => jobEvent(event, allAttempts));
   const ciEvents = (ci?.events || []).map(pullEvent);
-  return [
+  const technical = foldedPanel("Datos técnicos del trabajo", fields([
+      ["Etapa actual", label(roles, job.stage)], ["Intento activo", job.active_attempt?.id],
+      ["Último intento", job.last_attempt_id], ["Motivo registrado", job.reason], ["Proveedores", [...providers].join(", ")],
+      ["SHA base", sha(job.base_sha)], ["SHA candidato", sha(job.candidate_sha)], ["SHA publicado", sha(job.published_sha)],
+      ["Rondas consumidas", job.limits?.rounds], ["Límite de rondas", job.limits?.build_limit],
+    ]), "technical");
+  const content = [
     returnLink(),
     node("p", job.slug + " · Issue #" + job.number, { class: "meta" }),
     node("div", [node("h1", value(job.title, "Trabajo #" + job.number)),
@@ -1203,12 +1300,13 @@ function jobPage({ job, attempts, events, ci }) {
     node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number + " en GitHub", job.pr?.url),
       ci ? anchor("Detalle del PR observado", route({ pull: job.repo_id + "/" + job.pr.number })) : null],
     { class: "links" }),
-    section("Estado del trabajo", fields([
-      ["Etapa actual", label(roles, job.stage)], ["Intento activo", job.active_attempt?.id],
-      ["Último intento", job.last_attempt_id], ["Motivo registrado", job.reason], ["Proveedores", [...providers].join(", ")],
-      ["SHA base", sha(job.base_sha)], ["SHA candidato", sha(job.candidate_sha)], ["SHA publicado", sha(job.published_sha)],
-      ["Rondas consumidas", job.limits?.rounds], ["Límite de rondas", job.limits?.build_limit],
-    ]), "panel"),
+    node("nav", [
+      anchor("Resumen", "#overview"),
+      job.intervention.pending ? anchor("Intervención", "#intervention") : null,
+      anchor("Comprobaciones", "#verification"), anchor("Intentos", "#activity"),
+      anchor("Cronología", "#timeline"), anchor("Datos técnicos", "#technical"),
+    ], { class: "detail-nav", "aria-label": "Secciones del trabajo" }),
+    jobOverview(job, ci, recent[0]),
     receipt ? section("Recibo de la decisión", node("div", [
       node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
         : label(decisionResults, receipt.status), { role: "status" }),
@@ -1223,7 +1321,7 @@ function jobPage({ job, attempts, events, ci }) {
         ["Estado observado", label(states, job.state)]]),
     ]), "panel") : null,
     interventionPanel(job, allAttempts.get(job.intervention.failed_attempt || job.last_attempt_id)),
-    section("Recuperaciones automáticas", [
+    job.recovery?.used || job.state === "retry_wait" ? foldedPanel("Recuperaciones automáticas", [
       fields([["Presupuesto utilizado", job.recovery?.used], ["Límite autorizado", job.recovery?.limit],
         ["Construcciones de recuperación", job.recovery?.builds],
         ["Próxima etapa automática", label(roles, job.recovery?.stage)],
@@ -1233,11 +1331,12 @@ function jobPage({ job, attempts, events, ci }) {
         fields([["Fecha", when(item.at)], ["Motivo", item.reason], ["Candidato", sha(item.candidate)],
           ["Base", sha(item.base)]]), item.paths.length ? textList(item.paths) : null,
       ]))) : null,
-    ], "panel"),
+    ], "recoveries") : null,
     !job.intervention.pending && submission ? section("Envío de decisión", actionPanel(job), "panel") : null,
     active ? section("Etapa activa", attemptCard(active, job, previousFor(active))) : null,
-    repairPanel(job),
-    job.merge_evaluation || job.merge_intervention || job.merge_result ? section("Integración del PR", [
+    job.repair || job.ci_poll_error ? repairPanel(job) : null,
+    verificationPanel(job, ci),
+    job.merge_evaluation || job.merge_intervention || job.merge_result ? foldedPanel("Integración del PR", [
       fields([["Base evaluada", sha(job.merge_evaluation?.binding?.base)],
         ["Head evaluado", sha(job.merge_evaluation?.binding?.head)],
         ["Revisor", job.merge_evaluation?.reviewer?.provider],
@@ -1255,28 +1354,41 @@ function jobPage({ job, attempts, events, ci }) {
           ref + " · " + check.name + " · " + check.conclusion)),
         textList(job.merge_evaluation.result.missing_tests),
       ]) : null,
-    ], "panel") : null,
-    ci ? section("CI e historial de SHAs", ciHistory(ci, job)) : null,
-    job.checks ? section("Última comprobación local", checkReport(job.checks), "panel") : null,
+    ], "integration") : null,
+
     timeline([...jobEvents, ...ciEvents]),
-    section("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
-      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados.")),
+    foldedPanel("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
+      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados."), "activity", "attempt-history"),
+    technical,
   ];
+  return [node("div", content, { class: "job-detail" })];
 }
 
 function pullPage(data) {
   const { pull, events } = data;
-  return [
+  const status = section("Estado de CI", [
+    badge(...ciStatus(pull, data.job)),
+    node("p", ["Último sondeo · ", timeLabel(pull.observed_at)], { class: "meta" }),
+    fields([["Rama base", pull.base?.ref], ["Rama del PR", pull.head?.ref]]),
+    errorList({ ...pull.source_observation?.errors, ...pull.errors, ...pull.ci?.errors }),
+  ], "panel overview");
+  status.id = "overview";
+  status.tabIndex = -1;
+  return [node("div", [
     returnLink(),
-    node("h1", pull.slug + " · PR #" + pull.number),
+    node("p", pull.slug, { class: "meta" }),
+    node("h1", "PR #" + pull.number),
     node("div", [
       github("PR en GitHub", pull.url),
       pull.job?.number ? anchor("Trabajo #" + pull.job.number,
         route({ job: pull.repo_id + "/" + pull.job.number })) : null,
     ], { class: "links" }),
-    section("Estado de CI", ciHistory(data, data.job)),
+    node("nav", [anchor("Resumen", "#overview"), anchor("Checks y política", "#pr-verification"),
+      anchor("Cronología", "#timeline")], { class: "detail-nav", "aria-label": "Secciones del PR" }),
+    status,
+    foldedPanel("Comprobaciones y política del PR", ciHistory(data, data.job), "pr-verification"),
     timeline(events.map(pullEvent)),
-  ];
+  ], { class: "job-detail" })];
 }
 
 function render(data) {
@@ -1304,6 +1416,23 @@ function focusKey(item) {
 
 const focusable = 'a[href], button, select, summary, input, textarea, [tabindex="-1"]';
 
+function revealTarget() {
+  if (!/^#[\w-]+$/.test(location.hash)) return;
+  const target = document.getElementById(location.hash.slice(1));
+  if (!target) return;
+  for (let parent = target; parent && parent !== main; parent = parent.parentElement) {
+    if (parent.matches("details")) parent.open = true;
+  }
+  if (target.matches(".folded-panel")) target.querySelector("details").open = true;
+  if (target.tabIndex === -1 && target.hasAttribute("tabindex")) target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "start" });
+}
+window.addEventListener("hashchange", revealTarget);
+main.addEventListener("click", event => {
+  const link = event.target.closest('a[href^="#"]');
+  if (link?.hash === location.hash) revealTarget();
+});
+
 function paint() {
   if (currentData) replaceView(currentData);
 }
@@ -1311,7 +1440,7 @@ function paint() {
 function replaceView(data) {
   const pulls = data.pulls || [data.pull || data.ci?.pull].filter(Boolean);
   const snapshot = JSON.stringify([data, actionContext, actionNotice, actionError, sending, readStale,
-    Boolean(submission), Boolean(credential), draft.kind, draft.options.role, receipt, pulls.map(ciObservation)]);
+    Boolean(submission), Boolean(credential), draft.kind, draft.options.role, receipt, [...columnLimits], pulls.map(ciObservation)]);
   if (snapshot === lastView) return;
   const focused = document.activeElement;
   const key = main.contains(focused) && focused.matches(focusable) ? focusKey(focused) : null;
@@ -1321,10 +1450,15 @@ function replaceView(data) {
   const focusGroup = key && focused.closest("[id]")?.id;
   const selections = new Map([...main.querySelectorAll(".filters select, .filters input")]
     .map(input => [input.name, input.value]));
+  const columnScrolls = new Map([...main.querySelectorAll(".board .card-stack[id]")]
+    .map(list => [list.id, list.scrollTop]));
   const disclosures = new Map([...main.querySelectorAll("details[id]")].map(item => [item.id, item.open]));
   main.replaceChildren(...render(data).flat(Infinity).filter(item => item != null));
   for (const item of main.querySelectorAll("details[id]")) {
     if (disclosures.has(item.id)) item.open = disclosures.get(item.id);
+  }
+  for (const list of main.querySelectorAll(".board .card-stack[id]")) {
+    list.scrollTop = columnScrolls.get(list.id) || 0;
   }
   for (const input of main.querySelectorAll(".filters select, .filters input")) {
     const previous = selections.get(input.name);
@@ -1340,11 +1474,7 @@ function replaceView(data) {
     (replacement || main).focus({ preventScroll: true });
     if (replacement && selection) replacement.setSelectionRange(...selection);
   }
-  if (lastView === null && /^#[\w-]+$/.test(location.hash)) {
-    const target = document.getElementById(location.hash.slice(1));
-    if (target?.tabIndex === -1 && target.hasAttribute("tabindex")) target.focus({ preventScroll: true });
-    target?.scrollIntoView();
-  }
+  if (lastView === null) revealTarget();
   lastView = snapshot;
 }
 

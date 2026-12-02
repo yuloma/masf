@@ -36,7 +36,12 @@ class BrowserFixture(unittest.TestCase):
     def capture(self, name, *, full_page=True):
         folder = Path(os.environ.get("MASF_DASHBOARD_EVIDENCE", "/tmp/masf-dashboard-evidence"))
         folder.mkdir(parents=True, exist_ok=True)
+        position = self.page.evaluate("[scrollX, scrollY]")
+        if full_page:
+            self.page.evaluate("window.scrollTo(0, 0)")
         self.page.screenshot(path=folder / f"{name}.png", full_page=full_page)
+        if full_page:
+            self.page.evaluate("([x, y]) => window.scrollTo(x, y)", position)
         self.assertEqual(self.errors, [])
 
     def dashboard(self, query=""):
@@ -134,70 +139,91 @@ class ReadOnlyDashboardBrowser(BrowserFixture):
 
 
 class DashboardBrowser(BrowserFixture):
-    def test_board_uses_full_width_columns_and_expandable_history(self):
+    def test_board_has_six_columns_with_ten_recent_jobs_and_progressive_expansion(self):
         app = self.app
         slug = app.job["slug"]
-        rows = [(123, 51, slug, "pr_open", json.dumps({
-            "title": "Mejorar el tablero de trabajos de la fábrica",
-            "pr_number": 54,
-        }))]
-        rows.extend((123, number, slug, "merged", json.dumps({
-            "title": f"Mejora histórica {number}",
-        })) for number in range(1, 21))
+        states = ("building", "blocked", "checking", "pr_open", "queued", "merged")
         with app.worker.db:
             app.worker.db.execute("DELETE FROM jobs")
-            app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
-        self.dashboard()
-        history = self.page.locator("#completed-jobs")
-        active = self.page.get_by_role("region", name="Integración", exact=True)
-        self.expect(self.page.locator(".result-count")).to_have_text("21 trabajos · 1 activo · 20 terminados")
-        self.expect(history).not_to_have_attribute("open", "")
-        self.expect(active.locator(".job-title")).to_be_visible()
-        self.expect(active).not_to_contain_text("Desconocido")
-        self.expect(active).not_to_contain_text("Sin hora de inicio")
-        self.assertLess(self.page.locator("main").bounding_box()["height"], 850)
-        self.assertLess(active.bounding_box()["width"], 400)
-        self.assertGreater(active.bounding_box()["width"], 300)
-        lanes = self.page.locator(".board-lanes > .board-column")
-        self.expect(lanes).to_have_count(4)
-        self.assertEqual(lanes.nth(0).bounding_box()["y"], active.bounding_box()["y"])
-        self.capture("26-tablero-un-activo-1440")
+            for group, state in enumerate(states):
+                for index in range(1, 24):
+                    number = group * 100 + index
+                    app.worker.db.execute("INSERT INTO jobs VALUES(?,?,?,?,?)", (
+                        123, number, slug, state, json.dumps({"title": f"Trabajo {number}"})))
+                    app.worker.db.execute(
+                        "INSERT INTO events(repo_id,number,state,at,detail) VALUES(?,?,?,?,?)",
+                        (123, number, state, f"2026-12-{24-index:02d} 10:00:00", "{}"))
         self.page.set_viewport_size({"width": 1920, "height": 1080})
-        bounds = self.page.locator("main").bounding_box()
-        self.assertLessEqual(bounds["x"], 20)
-        self.assertGreaterEqual(bounds["width"], 1880)
-        self.assertLess(active.bounding_box()["width"], 500)
-        self.capture("29-tablero-ancho-completo-1920")
-        self.page.set_viewport_size({"width": 820, "height": 1180})
-        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
-        self.assertEqual(self.page.evaluate("getComputedStyle(document.querySelector('.board-lanes')).gridTemplateColumns.split(' ').length"), 2)
+        self.dashboard()
+        lanes = self.page.locator(".board-lanes > .board-column")
+        self.expect(lanes).to_have_count(6)
+        self.assertGreaterEqual(self.page.locator("main").bounding_box()["width"], 1880)
+        for index, lane in enumerate(lanes.all()):
+            self.expect(lane.locator(".column-count")).to_have_text("23")
+            self.expect(lane.locator(".job-card")).to_have_count(10)
+            self.expect(lane.locator(".job-title").first).to_have_text(f"#{index*100+1} · Trabajo {index*100+1}")
+            self.assertEqual(lane.bounding_box()["y"], lanes.first.bounding_box()["y"])
+        done = self.page.get_by_role("region", name="Terminados", exact=True)
+        more = done.get_by_role("button", name="Ver 10 más", exact=True)
+        more.focus()
+        self.page.keyboard.press("Enter")
+        self.expect(done.locator(".job-card")).to_have_count(20)
+        done.locator(".card-stack").evaluate("list => { list.scrollTop = 100; }")
+        with app.worker.db:
+            app.worker.db.execute("INSERT INTO events(repo_id,number,state,at,detail) VALUES(123,1,'building',?, '{}')",
+                                  ("2026-12-24 10:00:00",))
+        self.refresh()
+        self.expect(done.locator(".job-card")).to_have_count(20)
+        self.assertEqual(done.locator(".card-stack").evaluate("list => list.scrollTop"), 100)
+        done.get_by_role("button", name="Ver 3 más", exact=True).click()
+        self.expect(done.locator(".job-card")).to_have_count(23)
+        done.get_by_role("button", name="Mostrar solo 10", exact=True).click()
+        self.expect(done.locator(".job-card")).to_have_count(10)
+        self.page.locator(".board .card-stack").evaluate_all("lists => lists.forEach(list => { list.scrollTop = 0; })")
+        self.page.evaluate("window.scrollTo(0, 0)")
+        self.capture("30-tablero-seis-columnas-1920", full_page=False)
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
-        self.assertLess(active.bounding_box()["y"], lanes.nth(0).bounding_box()["y"])
-        self.capture("27-tablero-un-activo-390")
-        summary = history.locator("summary")
-        summary.focus()
-        self.page.keyboard.press("Enter")
-        self.expect(history.locator(".job-title")).to_have_count(20)
-        self.expect(history.locator(".job-title").first).to_be_visible()
-        self.page.set_viewport_size({"width": 1440, "height": 1000})
-        cards = history.locator(".job-card")
-        self.assertEqual(cards.nth(0).bounding_box()["y"], cards.nth(1).bounding_box()["y"])
-        self.capture("28-tablero-historial-1440")
-        self.refresh()
-        self.expect(history).to_have_attribute("open", "")
-        summary.click()
-        self.refresh()
-        self.expect(history).not_to_have_attribute("open", "")
-        self.page.get_by_label("Estado").select_option("merged")
-        self.page.get_by_role("button", name="Filtrar").click()
-        self.expect(history).to_have_attribute("open", "")
-        self.page.get_by_role("link", name="#20 · Mejora histórica 20", exact=True).click()
+        self.capture("31-tablero-seis-columnas-movil", full_page=False)
+        self.dashboard("?q=Trabajo+523")
+        self.expect(done.locator(".job-title")).to_have_count(1)
+        self.expect(done.locator(".job-title")).to_have_text("#523 · Trabajo 523")
+        done.locator(".job-title").click()
         self.page.get_by_role("link", name="Volver al tablero").click()
-        self.expect(history).to_have_attribute("open", "")
-        self.dashboard("?q=Mejora+histórica+20")
-        self.expect(history).to_have_attribute("open", "")
-        self.expect(history.locator(".job-title")).to_have_count(1)
+        self.expect(done.locator(".job-title")).to_have_count(1)
+
+    def test_job_detail_prioritizes_summary_and_keeps_technical_evidence_folded(self):
+        app = self.app
+        app.open_ci_pr()
+        app.snapshot_ci("completed", "success")
+        self.dashboard("?job=123/1")
+        self.expect(self.page.locator(".detail-nav")).to_be_visible()
+        self.expect(self.page.locator("#overview")).to_contain_text("PR abierto")
+        self.expect(self.page.locator("#verification")).to_contain_text("Comprobación local correcta")
+        self.expect(self.page.locator("#technical > details")).not_to_have_attribute("open", "")
+        self.expect(self.page.locator("#attempt-history")).not_to_have_attribute("open", "")
+        self.assertLess(self.page.locator("main").bounding_box()["height"], 1700)
+        self.capture("32-detalle-resumen-1440")
+        self.page.locator(".detail-nav").get_by_role("link", name="Datos técnicos", exact=True).click()
+        self.expect(self.page.locator("#technical > details")).to_have_attribute("open", "")
+        self.refresh()
+        self.expect(self.page.locator("#technical > details")).to_have_attribute("open", "")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.locator(".detail-nav").get_by_role("link", name="Resumen", exact=True).click()
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.capture("33-detalle-resumen-390", full_page=False)
+        self.page.set_viewport_size({"width": 1440, "height": 1000})
+        self.dashboard("?pull=123/3")
+        self.expect(self.page.locator(".detail-nav")).to_be_visible()
+        self.expect(self.page.locator("#pr-verification > details")).not_to_have_attribute("open", "")
+        self.page.locator(".detail-nav").get_by_role("link", name="Checks y política", exact=True).click()
+        self.expect(self.page.locator("#pr-verification > details")).to_have_attribute("open", "")
+        self.page.locator("#pr-verification > details > summary").click()
+        self.capture("34-detalle-pr-1440")
+        attempt = app.worker.db.execute("SELECT id FROM stage_attempts ORDER BY rowid LIMIT 1").fetchone()[0]
+        self.dashboard(f"?job=123/1#attempt-{attempt}")
+        self.expect(self.page.locator(f"#attempt-{attempt}")).to_be_visible()
+        self.expect(self.page.locator("#attempt-history")).to_have_attribute("open", "")
 
     def test_external_links_open_a_new_tab_while_internal_navigation_stays_local(self):
         app = self.app
@@ -276,7 +302,6 @@ class DashboardBrowser(BrowserFixture):
         self.page.keyboard.press("Tab")
         self.expect(self.page.get_by_role("link", name="Saltar al contenido")).to_be_focused()
         self.assertEqual(self.page.evaluate("getComputedStyle(document.activeElement).outlineStyle"), "solid")
-        self.page.locator("#completed-jobs summary").click()
         lanes = self.page.locator(".board-lanes > .board-column")
         self.assertEqual(lanes.nth(0).bounding_box()["y"], lanes.nth(1).bounding_box()["y"])
         self.capture("17-tablero-1440")
@@ -314,6 +339,9 @@ class DashboardBrowser(BrowserFixture):
             app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
         self.dashboard()
         board = self.page.locator(".board")
+        done = board.get_by_role("region", name="Terminados", exact=True)
+        while done.get_by_role("button", name="Ver ", exact=False).count():
+            done.get_by_role("button", name="Ver ", exact=False).click()
         for column, states in columns.items():
             region = board.get_by_role("region", name=column, exact=True)
             for state in states:
@@ -351,7 +379,8 @@ class DashboardBrowser(BrowserFixture):
         self.capture("19-tablero-movil-titulo-largo")
         self.page.get_by_role("link", name="#112 · " + title).click()
         self.expect(self.page.get_by_role("heading", name=title)).to_be_visible()
-        self.expect(self.page.get_by_text("a" * 40, exact=True).first).to_be_visible()
+        self.page.locator(".detail-nav").get_by_role("link", name="Datos técnicos", exact=True).click()
+        self.expect(self.page.locator("#technical").get_by_text("a" * 40, exact=True).first).to_be_visible()
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
         self.dashboard("?q=sin-coincidencias")
         self.expect(self.page.get_by_text("No hay trabajos para estos filtros.")).to_be_visible()
@@ -389,12 +418,12 @@ class DashboardBrowser(BrowserFixture):
         self.capture("23-tablero-error")
         fail_next_page = False
         self.refresh()
-        self.expect(self.page.locator(".job-card")).to_have_count(101)
+        self.expect(self.page.locator(".job-card")).to_have_count(10)
         fail_next_page = True
         self.refresh()
         self.expect(self.page.locator("#notice")).to_contain_text("Se conserva la última lectura")
         self.expect(self.page.locator("#freshness")).to_contain_text("desactualizados")
-        self.expect(self.page.locator(".job-card")).to_have_count(101)
+        self.expect(self.page.locator(".job-card")).to_have_count(10)
         self.capture("24-tablero-desactualizado", full_page=False)
         fail_next_page = False
         with app.worker.db:
@@ -519,7 +548,7 @@ class DashboardBrowser(BrowserFixture):
         self.applied("Planificación")
         receipt_id = self.page.get_by_role("heading", name="Recibo de la decisión").locator("..").locator(
             "dl div").filter(has_text="Recibo").locator("dd").inner_text()
-        applied_event = self.page.locator("#timeline details").filter(has_text=receipt_id).filter(has_text="Aplicada")
+        applied_event = self.page.locator('#timeline details[id^="job-event-"]').filter(has_text=receipt_id).filter(has_text="Aplicada")
         self.expect(applied_event).to_have_count(1)
         applied_event.locator("summary").click()
         self.expect(applied_event.get_by_text(receipt_id, exact=True)).to_be_visible()
@@ -545,6 +574,9 @@ class DashboardBrowser(BrowserFixture):
         self.applied("Publicación")
         self.assertEqual(app.run_ready(), 0)
         self.expect(self.page.get_by_text("PR abierto", exact=True).first).to_be_visible(timeout=15000)
+        self.page.locator("#attempt-history > summary").click()
+        for summary in self.page.locator('.attempt details[id$="-technical"] > summary').all():
+            summary.click()
         for expected in ("fixture-plan-1", "fixture-plan-2", "No comunicado", "cursor", "codex"):
             self.expect(self.page.locator(".attempt").get_by_text(expected, exact=True).first).to_be_visible()
         self.expect(self.page.locator(".attempt").get_by_text("0 tokens", exact=False).first).to_be_visible()
@@ -620,6 +652,7 @@ class DashboardBrowser(BrowserFixture):
         app.snapshot_ci("completed", "success")
         self.refresh()
         self.expect(self.page.get_by_text("CI correcto", exact=True).first).to_be_visible()
+        self.page.locator("#ci-details > summary").click()
         self.expect(self.page.get_by_role("heading", name="Head histórico").first).to_be_visible()
         self.capture("16-ci-reparado")
 

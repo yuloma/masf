@@ -27,7 +27,7 @@ class BrowserFixture(unittest.TestCase):
         self.origin = f"http://127.0.0.1:{self.app.port}"
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
-        browser = playwright.chromium.launch()
+        browser = playwright.chromium.launch(executable_path=os.environ.get("MASF_DASHBOARD_CHROMIUM"))
         self.addCleanup(browser.close)
         self.page = browser.new_page(viewport={"width": 1440, "height": 1000})
         self.errors = []
@@ -134,6 +134,57 @@ class ReadOnlyDashboardBrowser(BrowserFixture):
 
 
 class DashboardBrowser(BrowserFixture):
+    def test_board_keeps_active_work_above_a_compact_expandable_history(self):
+        app = self.app
+        slug = app.job["slug"]
+        rows = [(123, 51, slug, "pr_open", json.dumps({
+            "title": "Mejorar el tablero de trabajos de la fábrica",
+            "pr_number": 54,
+        }))]
+        rows.extend((123, number, slug, "merged", json.dumps({
+            "title": f"Mejora histórica {number}",
+        })) for number in range(1, 21))
+        with app.worker.db:
+            app.worker.db.execute("DELETE FROM jobs")
+            app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
+        self.dashboard()
+        history = self.page.locator("#completed-jobs")
+        active = self.page.get_by_role("region", name="Integración", exact=True)
+        self.expect(self.page.locator(".result-count")).to_have_text("21 trabajos · 1 activo · 20 terminados")
+        self.expect(history).not_to_have_attribute("open", "")
+        self.expect(active.locator(".job-title")).to_be_visible()
+        self.expect(active).not_to_contain_text("Desconocido")
+        self.expect(active).not_to_contain_text("Sin hora de inicio")
+        self.assertLess(self.page.locator("main").bounding_box()["height"], 850)
+        self.assertGreater(active.bounding_box()["width"], 1000)
+        self.capture("26-tablero-un-activo-1440")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.capture("27-tablero-un-activo-390")
+        summary = history.locator("summary")
+        summary.focus()
+        self.page.keyboard.press("Enter")
+        self.expect(history.locator(".job-title")).to_have_count(20)
+        self.expect(history.locator(".job-title").first).to_be_visible()
+        self.page.set_viewport_size({"width": 1440, "height": 1000})
+        cards = history.locator(".job-card")
+        self.assertEqual(cards.nth(0).bounding_box()["y"], cards.nth(1).bounding_box()["y"])
+        self.capture("28-tablero-historial-1440")
+        self.refresh()
+        self.expect(history).to_have_attribute("open", "")
+        summary.click()
+        self.refresh()
+        self.expect(history).not_to_have_attribute("open", "")
+        self.page.get_by_label("Estado").select_option("merged")
+        self.page.get_by_role("button", name="Filtrar").click()
+        self.expect(history).to_have_attribute("open", "")
+        self.page.get_by_role("link", name="#20 · Mejora histórica 20", exact=True).click()
+        self.page.get_by_role("link", name="Volver al tablero").click()
+        self.expect(history).to_have_attribute("open", "")
+        self.dashboard("?q=Mejora+histórica+20")
+        self.expect(history).to_have_attribute("open", "")
+        self.expect(history.locator(".job-title")).to_have_count(1)
+
     def test_board_projects_the_complete_queue_and_preserves_filters(self):
         app = self.app
         columns = {
@@ -177,10 +228,13 @@ class DashboardBrowser(BrowserFixture):
         with app.worker.db:
             app.worker.db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?)", rows)
         self.dashboard()
-        self.capture("17-tablero-1440")
         self.page.keyboard.press("Tab")
         self.expect(self.page.get_by_role("link", name="Saltar al contenido")).to_be_focused()
         self.assertEqual(self.page.evaluate("getComputedStyle(document.activeElement).outlineStyle"), "solid")
+        self.page.locator("#completed-jobs summary").click()
+        lanes = self.page.locator(".board-lanes > .board-column")
+        self.assertEqual(lanes.nth(0).bounding_box()["y"], lanes.nth(1).bounding_box()["y"])
+        self.capture("17-tablero-1440")
         for selector in (".job-repo", ".job-title", ".badge.active", ".badge.blocked",
                          ".badge.verify", ".badge.integrate", ".badge.done"):
             contrast = self.page.locator(selector).first.evaluate(r"""item => {
@@ -228,7 +282,7 @@ class DashboardBrowser(BrowserFixture):
         self.page.get_by_role("searchbox", name="Buscar trabajos").fill("resultado posterior")
         self.page.get_by_role("button", name="Filtrar").click()
         self.expect(board.locator(".job-card")).to_have_count(1)
-        self.page.get_by_label("Repositorio").select_option(other)
+        self.page.locator('select[name="repo"]').select_option(other)
         self.page.get_by_label("Estado").select_option("building")
         self.page.get_by_role("button", name="Filtrar").click()
         board_url = self.page.url
@@ -367,6 +421,7 @@ class DashboardBrowser(BrowserFixture):
 
         def create(*args):
             instance = worker.Worker(*args)
+            app.job = instance.job
             instance.url = str(app.source)
             instance.recover = lambda: None
             instance.test = app.check
@@ -446,8 +501,8 @@ class DashboardBrowser(BrowserFixture):
         self.assertEqual(app.run_ready(), 0)
         self.expect(self.page.get_by_text("PR abierto", exact=True).first).to_be_visible(timeout=15000)
         for expected in ("fixture-plan-1", "fixture-plan-2", "No comunicado", "cursor", "codex"):
-            self.expect(self.page.get_by_text(expected, exact=True).first).to_be_visible()
-        self.expect(self.page.get_by_text("0 tokens", exact=False).first).to_be_visible()
+            self.expect(self.page.locator(".attempt").get_by_text(expected, exact=True).first).to_be_visible()
+        self.expect(self.page.locator(".attempt").get_by_text("0 tokens", exact=False).first).to_be_visible()
         self.capture("09-reanudacion-completa-y-trazabilidad")
 
     def test_timeout_recovers_files_from_browser(self):

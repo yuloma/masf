@@ -23,6 +23,10 @@ Usa el directorio de estado de la instalación (`$XDG_STATE_HOME/masf`, por defe
 
 Si aparece un estado que el panel aún desconoce, se muestra en **Otros estados**. Un reintento programado muestra **Reintento automático**, su fecha prevista y la etapa a la que volverá cuando se hayan registrado. Una intervención muestra la causa y la reanudación prevista si consta. La hora de cada tarjeta es el inicio del intento activo comunicado por MASF. El proveedor corresponde a ese mismo intento. Las fechas se muestran en la zona horaria del navegador. La tarjeta identifica una comprobación local correcta solo si su SHA coincide con el candidato vigente o, en ausencia de candidato, con el SHA publicado.
 
+El tablero dedica el ancho disponible a las etapas con trabajos. Las etapas vacías se muestran en una franja compacta, con su nombre y contador. **Terminados** ocupa una sección propia con el contador completo y el historial recogido inicialmente. Pulsa **Ver historial** para desplegar sus tarjetas en una cuadrícula. La búsqueda y los filtros por estados terminados abren el historial automáticamente para mostrar las coincidencias; **Actualizar** conserva si lo has abierto o cerrado. El resumen distingue trabajos activos, en cola y terminados. Por ejemplo, con un PR abierto y 20 trabajos fusionados se muestran `21 trabajos · 1 activo · 20 terminados`, con el PR visible antes del historial.
+
+Las tarjetas muestran el repositorio y el estado sobre el título, seguidos de la comprobación y los enlaces. La etapa, el proveedor y el inicio se muestran cuando constan y corresponden a un trabajo sin terminar. Una etapa en ejecución sin fecha indica **Sin inicio de intento registrado**. Los trabajos en espera y terminados omiten las líneas de actividad que no les corresponden; el detalle conserva la consulta de datos ausentes e históricos.
+
 En **Buscar trabajos**, escribe parte de un título o repositorio, o un número de issue exacto con o sin `#`. Combina la búsqueda con **Repositorio** y **Estado** y pulsa **Filtrar**. **Listado** muestra el mismo conjunto de trabajos. Por ejemplo, `http://127.0.0.1:8765/dashboard/?state=building&layout=list` abre el listado de trabajos en construcción. La URL guarda los filtros aplicados y la presentación. El título de la tarjeta abre el detalle y **Volver al tablero** o **Volver al listado** restaura ese contexto. **Ver evidencia** lleva a la cronología. **Revisar intervención** abre el panel correspondiente cuando el servicio admite intervenciones.
 
 El panel recorre todas las páginas de la selección antes de mostrar trabajos y contadores. Consolida las identidades repetidas si la cola cambia durante la lectura. Si falla una página, indica que faltan datos y conserva la última lectura completa cuando existe. **Actualizar** vuelve a recorrer la selección. Los formularios de intervención requieren una lectura actualizada en el panel y el servidor vuelve a validar el contexto al recibir y aplicar la decisión.
@@ -115,7 +119,11 @@ MASF_DASHBOARD_BROWSER=1 MASF_DASHBOARD_EVIDENCE=/tmp/masf-dashboard-evidence \
   python3 -m unittest tests.test_dashboard_browser -v
 ```
 
+Si usas Chromium o Chrome del sistema, puedes seleccionar su ejecutable con `MASF_DASHBOARD_CHROMIUM=/usr/bin/google-chrome` en el segundo comando. Si se omite, Playwright utiliza su Chromium instalado.
+
 Compara `17-tablero-1440.png` y `18-tablero-390.png` con la referencia visual aportada por el operador. Revisa la jerarquía, los rótulos, el foco, el contraste y la lectura de títulos, repositorios y SHAs largos. Las demás capturas cubren carga, error, cola vacía, observación de solo lectura y los flujos de intervención y CI. La aceptación sigue el recibo hasta su aplicación, comprueba el evento correspondiente y recorre una cola de más de 100 trabajos. [Aceptación de I5](implementacion.md#i5--dashboard-e-intervención).
+
+La regresión con un PR abierto y 20 terminados genera `26-tablero-un-activo-1440.png`, `27-tablero-un-activo-390.png` y `28-tablero-historial-1440.png`. Comprueba que el historial recogido no alarga el tablero de escritorio más allá de 850 px, el activo aprovecha el ancho, el móvil carece de desbordamiento horizontal y el historial se abre con teclado. También valida su conservación tras actualizar, la búsqueda de un terminado y el regreso desde su detalle con el filtro aplicado.
 
 ## Instrucciones y comprobaciones del proyecto
 

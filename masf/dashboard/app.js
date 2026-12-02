@@ -405,11 +405,13 @@ function jobCard(job) {
   const reason = intervention?.reason || job.reason;
   const next = intervention?.retry_stage || job.recovery?.stage;
   const attempt = job.active_attempt;
+  const terminal = jobColumns.get(job.state) === "done";
+  const executing = ["planning", "building", "checking", "reviewing", "publishing", "merge_review"].includes(job.state);
   return node("li", [
     node("div", [
-      node("p", job.slug, { class: "job-repo meta" }),
+      node("div", [node("p", job.slug, { class: "job-repo meta" }),
+        badge(label(states, job.state), jobTone(job))], { class: "card-heading" }),
       node("h3", jobTitle(job)),
-      badge(label(states, job.state), jobTone(job)),
     ], { class: "job-identity" }),
     intervention?.pending ? node("div", [
       node("strong", interventionType(job)),
@@ -423,11 +425,13 @@ function jobCard(job) {
       reason ? node("p", reason) : null,
     ], { class: "card-callout retry" }) : null,
     node("div", [
-      node("p", ["Etapa · ", label(roles, job.stage), attempt?.provider ? " · " + attempt.provider : null],
-        { class: "meta" }),
-      node("p", attempt?.started_at != null
-        ? ["Inicio del intento activo · ", timeLabel(attempt.started_at)]
-        : "Sin hora de inicio de intento activo", { class: "meta" }),
+      !terminal && (job.stage || attempt?.provider) ? node("p", [
+        job.stage ? label(roles, job.stage) : null, job.stage && attempt?.provider ? " · " : null,
+        attempt?.provider || null,
+      ], { class: "meta" }) : null,
+      !terminal && attempt?.started_at != null ? node("p",
+        ["Inicio del intento activo · ", timeLabel(attempt.started_at)], { class: "meta" })
+        : executing ? node("p", "Sin inicio de intento registrado", { class: "meta" }) : null,
       node("p", jobCheckSummary(job), { class: "meta" }),
     ], { class: "job-facts" }),
     node("div", [
@@ -438,7 +442,7 @@ function jobCard(job) {
         ? jobSectionLink(job, "Revisar intervención", "intervention")
         : node("span", "Solo observación", { class: "meta" })),
     ].filter(Boolean), { class: "links card-links" }),
-  ], { class: "job-card" });
+  ], { class: "job-card" + (terminal ? " is-terminal" : "") });
 }
 
 function displayedJobs(jobs) {
@@ -451,15 +455,35 @@ function displayedJobs(jobs) {
 
 function stageColumn(column, jobs) {
   const id = "column-" + column.key;
-  return node("section", [
-    node("div", [
-      node("h2", column.title, { id }),
-      node("span", String(jobs.length), { class: "column-count", "aria-label": jobs.length + " trabajos" }),
-    ], { class: "column-header" }),
-    jobs.length
-      ? node("ul", jobs.map(jobCard), { class: "card-stack" })
-      : node("p", "Sin trabajos", { class: "column-empty meta" }),
-  ], { class: "board-column " + column.key, "aria-labelledby": id });
+  const header = node("div", [
+    node("h2", column.title, { id }),
+    node("span", String(jobs.length), { class: "column-count", "aria-label": jobs.length + " trabajos" }),
+  ], { class: "column-header" });
+  const cards = node("ul", jobs.map(jobCard), { class: "card-stack" });
+  const history = column.key === "done";
+  const contents = history && jobs.length ? node("details", [
+    node("summary", [node("span", "Ver historial"),
+      node("span", "Trabajos fusionados, cerrados y cancelados", { class: "meta" })]), cards,
+  ], { id: "completed-jobs", ...((search || jobColumns.get(state) === "done") && { open: "" }) })
+    : jobs.length ? cards : node("p", "Sin trabajos", { class: "column-empty meta" });
+  return node("section", [header, contents], {
+    class: "board-column " + column.key + (!jobs.length ? " is-empty" : ""), "aria-labelledby": id,
+  });
+}
+
+function jobBoard(buckets) {
+  const active = columns.filter(column => !["done", "queued"].includes(column.key) && buckets.get(column.key).length);
+  const empty = columns.filter(column => column.key !== "done" && column.key !== "other"
+    && !buckets.get(column.key).length);
+  return node("div", [
+    active.length ? node("div", active.map(column => stageColumn(column, buckets.get(column.key))), {
+      class: "board-lanes lanes-" + Math.min(active.length, 4),
+    }) : null,
+    buckets.get("queued").length
+      ? stageColumn(columns.find(column => column.key === "queued"), buckets.get("queued")) : null,
+    empty.length ? node("div", empty.map(column => stageColumn(column, [])), { class: "idle-stages" }) : null,
+    stageColumn(columns.find(column => column.key === "done"), buckets.get("done")),
+  ], { class: "board" });
 }
 
 function interventionList(jobs) {
@@ -483,7 +507,9 @@ function jobsPage({ repositories, jobs }) {
   const shown = displayedJobs(jobs);
   const buckets = new Map(columns.map(column => [column.key, []]));
   for (const job of shown) buckets.get(jobColumns.get(job.state) || "other").push(job);
-  const visible = columns.filter(column => column.key !== "other" || buckets.get(column.key).length);
+  const finished = buckets.get("done").length;
+  const active = shown.length - finished - buckets.get("queued").length;
+  const count = (amount, singular, plural) => amount + " " + (amount === 1 ? singular : plural);
   const layoutLinks = node("nav", [["", "Tablero"], ["list", "Listado"]].map(([key, title]) =>
     node("a", title, { href: route({ layout: key }), ...(layout === key && { "aria-current": "page" }) })),
   { class: "layout-switch", "aria-label": "Presentación de trabajos" });
@@ -494,12 +520,15 @@ function jobsPage({ repositories, jobs }) {
     ], { class: "page-heading" }),
     filterForm(repositories, jobs),
     intervention ? interventionList(shown) : [
-      node("p", shown.length === 1 ? "1 trabajo" : shown.length + " trabajos", { class: "result-count meta" }),
+      node("p", [count(shown.length, "trabajo", "trabajos"),
+        count(active, "activo", "activos"), count(finished, "terminado", "terminados"),
+        ...(buckets.get("queued").length ? [count(buckets.get("queued").length, "en cola", "en cola")] : []),
+      ].join(" · "), { class: "result-count meta" }),
       shown.length ? null : node("p", slug || state || search
         ? "No hay trabajos para estos filtros." : "La cola de trabajos está vacía.", { class: "empty-state" }),
       layout === "list"
         ? (shown.length ? node("ul", shown.map(jobCard), { class: "jobs-list card-stack" }) : null)
-        : node("div", visible.map(column => stageColumn(column, buckets.get(column.key))), { class: "board" }),
+        : jobBoard(buckets),
     ],
   ];
 }
@@ -1289,9 +1318,11 @@ function replaceView(data) {
   const focusGroup = key && focused.closest("[id]")?.id;
   const selections = new Map([...main.querySelectorAll(".filters select, .filters input")]
     .map(input => [input.name, input.value]));
-  const disclosures = new Set([...main.querySelectorAll("details[open][id]")].map(item => item.id));
+  const disclosures = new Map([...main.querySelectorAll("details[id]")].map(item => [item.id, item.open]));
   main.replaceChildren(...render(data).flat(Infinity).filter(item => item != null));
-  for (const item of main.querySelectorAll("details[id]")) item.open = disclosures.has(item.id);
+  for (const item of main.querySelectorAll("details[id]")) {
+    if (disclosures.has(item.id)) item.open = disclosures.get(item.id);
+  }
   for (const input of main.querySelectorAll(".filters select, .filters input")) {
     const previous = selections.get(input.name);
     if (previous !== undefined && (!input.options || [...input.options].some(option => option.value === previous))) {

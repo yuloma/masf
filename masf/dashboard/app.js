@@ -1271,6 +1271,65 @@ function verificationPanel(job, ci) {
   return panel;
 }
 
+function detailTabs(items, title) {
+  const root = node("div", null, { class: "detail-tabs" });
+  const buttons = items.map(item => {
+    const button = node("button", item.title, {
+      type: "button", role: "tab", id: "tab-" + item.key, name: "tab-" + item.key,
+      "aria-controls": "tab-panel-" + item.key, "data-tab": item.key,
+      "aria-selected": "false", tabindex: "-1",
+    });
+    button.addEventListener("click", () => {
+      if (location.hash !== "#" + item.key) history.pushState(null, "", "#" + item.key);
+      selectDetailTab(root, item.key);
+      openDetailTarget(root.querySelector("#" + item.key));
+    });
+    button.addEventListener("keydown", event => {
+      const index = buttons.indexOf(button);
+      const next = { ArrowRight: (index + 1) % buttons.length,
+        ArrowLeft: (index + buttons.length - 1) % buttons.length,
+        Home: 0, End: buttons.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      buttons[next].click();
+      buttons[next].focus({ preventScroll: true });
+    });
+    return button;
+  });
+  root.append(node("div", buttons, { role: "tablist", class: "detail-nav", "aria-label": title }),
+    ...items.map(item => node("div", item.children, {
+      id: "tab-panel-" + item.key, role: "tabpanel", "aria-labelledby": "tab-" + item.key,
+      class: "detail-tab-panel", "data-tab": item.key, tabindex: "0",
+    })));
+  selectDetailTab(root, tabForHash(root));
+  return root;
+}
+
+function tabForHash(root) {
+  const key = /^#[\w-]+$/.test(location.hash) ? location.hash.slice(1) : "";
+  const direct = [...root.querySelectorAll('[role="tab"]')].find(button => button.dataset.tab === key);
+  const target = key ? [...root.querySelectorAll("[id]")].find(item => item.id === key) : null;
+  return direct?.dataset.tab || target?.closest('[role="tabpanel"]')?.dataset.tab
+    || root.querySelector('[role="tab"]').dataset.tab;
+}
+
+function selectDetailTab(root, key) {
+  for (const button of root.querySelectorAll('[role="tab"]')) {
+    const selected = button.dataset.tab === key;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+  for (const panel of root.querySelectorAll('[role="tabpanel"]')) panel.hidden = panel.dataset.tab !== key;
+}
+
+function openDetailTarget(target) {
+  if (!target) return;
+  for (let parent = target; parent && parent !== main; parent = parent.parentElement) {
+    if (parent.matches("details")) parent.open = true;
+  }
+  if (target.matches(".folded-panel")) target.querySelector("details").open = true;
+}
+
 function jobPage({ job, attempts, events, ci }) {
   const allAttempts = new Map(attempts.map(record => [record.id, record]));
   for (const event of events) {
@@ -1292,36 +1351,7 @@ function jobPage({ job, attempts, events, ci }) {
       ["SHA base", sha(job.base_sha)], ["SHA candidato", sha(job.candidate_sha)], ["SHA publicado", sha(job.published_sha)],
       ["Rondas consumidas", job.limits?.rounds], ["Límite de rondas", job.limits?.build_limit],
     ]), "technical");
-  const content = [
-    returnLink(),
-    node("p", job.slug + " · Issue #" + job.number, { class: "meta" }),
-    node("div", [node("h1", value(job.title, "Trabajo #" + job.number)),
-      badge(label(states, job.state), jobTone(job))], { class: "title-row" }),
-    node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number + " en GitHub", job.pr?.url),
-      ci ? anchor("Detalle del PR observado", route({ pull: job.repo_id + "/" + job.pr.number })) : null],
-    { class: "links" }),
-    node("nav", [
-      anchor("Resumen", "#overview"),
-      job.intervention.pending ? anchor("Intervención", "#intervention") : null,
-      anchor("Comprobaciones", "#verification"), anchor("Intentos", "#activity"),
-      anchor("Cronología", "#timeline"), anchor("Datos técnicos", "#technical"),
-    ], { class: "detail-nav", "aria-label": "Secciones del trabajo" }),
-    jobOverview(job, ci, recent[0]),
-    receipt ? section("Recibo de la decisión", node("div", [
-      node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
-        : label(decisionResults, receipt.status), { role: "status" }),
-      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Origen", decisionOrigin(receipt.origin)],
-        ["Decisión", label(decisionNames, receipt.kind)],
-        ["Aceptada", when(receipt.accepted_at)],
-        ...(receipt.applied_at ? [["Aplicada por el controlador", when(receipt.applied_at)],
-          ["Estado reanudado", label(states, receipt.state)]] : []),
-        ...(receipt.rejected_at ? [["Rechazada el", when(receipt.rejected_at)],
-          ["Motivo del rechazo", receipt.error?.message]] : []),
-        ["Estado previsto", receipt.status === "accepted" ? label(states, receipt.resume_state) : null],
-        ["Estado observado", label(states, job.state)]]),
-    ]), "panel") : null,
-    interventionPanel(job, allAttempts.get(job.intervention.failed_attempt || job.last_attempt_id)),
-    job.recovery?.used || job.state === "retry_wait" ? foldedPanel("Recuperaciones automáticas", [
+  const recoverySection = job.recovery?.used || job.state === "retry_wait" ? foldedPanel("Recuperaciones automáticas", [
       fields([["Presupuesto utilizado", job.recovery?.used], ["Límite autorizado", job.recovery?.limit],
         ["Construcciones de recuperación", job.recovery?.builds],
         ["Próxima etapa automática", label(roles, job.recovery?.stage)],
@@ -1331,12 +1361,8 @@ function jobPage({ job, attempts, events, ci }) {
         fields([["Fecha", when(item.at)], ["Motivo", item.reason], ["Candidato", sha(item.candidate)],
           ["Base", sha(item.base)]]), item.paths.length ? textList(item.paths) : null,
       ]))) : null,
-    ], "recoveries") : null,
-    !job.intervention.pending && submission ? section("Envío de decisión", actionPanel(job), "panel") : null,
-    active ? section("Etapa activa", attemptCard(active, job, previousFor(active))) : null,
-    job.repair || job.ci_poll_error ? repairPanel(job) : null,
-    verificationPanel(job, ci),
-    job.merge_evaluation || job.merge_intervention || job.merge_result ? foldedPanel("Integración del PR", [
+    ], "recoveries") : null;
+  const integrationSection = job.merge_evaluation || job.merge_intervention || job.merge_result ? foldedPanel("Integración del PR", [
       fields([["Base evaluada", sha(job.merge_evaluation?.binding?.base)],
         ["Head evaluado", sha(job.merge_evaluation?.binding?.head)],
         ["Revisor", job.merge_evaluation?.reviewer?.provider],
@@ -1354,14 +1380,49 @@ function jobPage({ job, attempts, events, ci }) {
           ref + " · " + check.name + " · " + check.conclusion)),
         textList(job.merge_evaluation.result.missing_tests),
       ]) : null,
-    ], "integration") : null,
+    ], "integration") : null;
+  const interventionItems = [
+    receipt ? section("Recibo de la decisión", node("div", [
+      node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
+        : label(decisionResults, receipt.status), { role: "status" }),
+      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Origen", decisionOrigin(receipt.origin)],
+        ["Decisión", label(decisionNames, receipt.kind)],
+        ["Aceptada", when(receipt.accepted_at)],
+        ...(receipt.applied_at ? [["Aplicada por el controlador", when(receipt.applied_at)],
+          ["Estado reanudado", label(states, receipt.state)]] : []),
+        ...(receipt.rejected_at ? [["Rechazada el", when(receipt.rejected_at)],
+          ["Motivo del rechazo", receipt.error?.message]] : []),
+        ["Estado previsto", receipt.status === "accepted" ? label(states, receipt.resume_state) : null],
+        ["Estado observado", label(states, job.state)]]),
+    ]), "panel") : null,
+    interventionPanel(job, allAttempts.get(job.intervention.failed_attempt || job.last_attempt_id)),
+    !job.intervention.pending && submission ? section("Envío de decisión", actionPanel(job), "panel") : null,
+  ].filter(Boolean);
+  return [node("div", [
+    returnLink(),
+    node("p", job.slug + " · Issue #" + job.number, { class: "meta" }),
+    node("div", [node("h1", value(job.title, "Trabajo #" + job.number)),
+      badge(label(states, job.state), jobTone(job))], { class: "title-row" }),
+    node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number + " en GitHub", job.pr?.url),
+      ci ? anchor("Detalle del PR observado", route({ pull: job.repo_id + "/" + job.pr.number })) : null],
+    { class: "links" }),
 
-    timeline([...jobEvents, ...ciEvents]),
-    foldedPanel("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
-      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados."), "activity", "attempt-history"),
-    technical,
-  ];
-  return [node("div", content, { class: "job-detail" })];
+    detailTabs([
+      { key: "overview", title: "Resumen", children: [
+        jobOverview(job, ci, recent[0]),
+        active ? section("Etapa activa", attemptCard(active, job, previousFor(active))) : null,
+        recoverySection, integrationSection,
+      ] },
+      ...(interventionItems.length ? [{ key: "intervention", title: "Intervención", children: interventionItems }] : []),
+      { key: "verification", title: "Comprobaciones", children: [
+        job.repair || job.ci_poll_error ? repairPanel(job) : null, verificationPanel(job, ci),
+      ] },
+      { key: "activity", title: "Intentos", children: foldedPanel("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
+      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados."), "activity", "attempt-history") },
+      { key: "timeline", title: "Cronología", children: timeline([...jobEvents, ...ciEvents]) },
+      { key: "technical", title: "Datos técnicos", children: technical },
+    ], "Secciones del trabajo"),
+  ], { class: "job-detail" })];
 }
 
 function pullPage(data) {
@@ -1383,11 +1444,12 @@ function pullPage(data) {
       pull.job?.number ? anchor("Trabajo #" + pull.job.number,
         route({ job: pull.repo_id + "/" + pull.job.number })) : null,
     ], { class: "links" }),
-    node("nav", [anchor("Resumen", "#overview"), anchor("Checks y política", "#pr-verification"),
-      anchor("Cronología", "#timeline")], { class: "detail-nav", "aria-label": "Secciones del PR" }),
-    status,
-    foldedPanel("Comprobaciones y política del PR", ciHistory(data, data.job), "pr-verification"),
-    timeline(events.map(pullEvent)),
+    detailTabs([
+      { key: "overview", title: "Resumen", children: status },
+      { key: "pr-verification", title: "Checks y política", children:
+        foldedPanel("Comprobaciones y política del PR", ciHistory(data, data.job), "pr-verification") },
+      { key: "timeline", title: "Cronología", children: timeline(events.map(pullEvent)) },
+    ], "Secciones del PR"),
   ], { class: "job-detail" })];
 }
 
@@ -1417,20 +1479,29 @@ function focusKey(item) {
 const focusable = 'a[href], button, select, summary, input, textarea, [tabindex="-1"]';
 
 function revealTarget() {
-  if (!/^#[\w-]+$/.test(location.hash)) return;
-  const target = document.getElementById(location.hash.slice(1));
-  if (!target) return;
-  for (let parent = target; parent && parent !== main; parent = parent.parentElement) {
-    if (parent.matches("details")) parent.open = true;
+  const root = main.querySelector(".detail-tabs");
+  if (!root) return;
+  const key = tabForHash(root);
+  selectDetailTab(root, key);
+  const target = /^#[\w-]+$/.test(location.hash) ? document.getElementById(location.hash.slice(1)) : null;
+  openDetailTarget(target);
+  const direct = [...root.querySelectorAll('[role="tab"]')].find(button => button.dataset.tab === location.hash.slice(1));
+  if (direct || (!location.hash && lastView !== null)) {
+    root.querySelector('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
+  } else if (target) {
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
   }
-  if (target.matches(".folded-panel")) target.querySelector("details").open = true;
-  if (target.tabIndex === -1 && target.hasAttribute("tabindex")) target.focus({ preventScroll: true });
-  target.scrollIntoView({ block: "start" });
 }
 window.addEventListener("hashchange", revealTarget);
+window.addEventListener("popstate", revealTarget);
 main.addEventListener("click", event => {
   const link = event.target.closest('a[href^="#"]');
-  if (link?.hash === location.hash) revealTarget();
+  if (!link || !main.querySelector(".detail-tabs")) return;
+  event.preventDefault();
+  if (link.hash !== location.hash) history.pushState(null, "", link.hash);
+  revealTarget();
 });
 
 function paint() {

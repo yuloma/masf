@@ -359,6 +359,20 @@ function interventionType(job) {
   return "Bloqueo";
 }
 
+function interventionLabel(job) {
+  if (job.intervention.head_conflict) return "Aceptar head";
+  if (job.intervention.scope_changed) return "Confirmar alcance";
+  if (job.intervention.questions.length) return "Responder pregunta";
+  if (job.intervention.protected_paths?.length) return "Autorizar rutas";
+  return "Revisar intervención";
+}
+
+function interventionLink(job) {
+  const link = jobSectionLink(job, job.intervention.head_conflict ? "Aceptar head" : "Revisar intervención", "intervention");
+  link.className = "intervention-link";
+  return link;
+}
+
 function jobURL(job) {
   return route({ job: job.repo_id + "/" + job.number });
 }
@@ -444,7 +458,7 @@ function jobCard(job) {
         : node("span", "Sin PR vinculado", { class: "meta" }),
       jobSectionLink(job, "Ver evidencia", "timeline"),
       intervention?.pending && (job.actions_enabled
-        ? jobSectionLink(job, "Revisar intervención", "intervention")
+        ? interventionLink(job)
         : node("span", "Solo observación", { class: "meta" })),
     ].filter(Boolean), { class: "links card-links" }),
   ], { class: "job-card" + (terminal ? " is-terminal" : "") });
@@ -522,7 +536,7 @@ function interventionList(jobs) {
       job.reason ? node("p", job.reason, { class: "meta" }) : null,
       node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number, job.pr?.url),
         jobSectionLink(job, "Ver evidencia", "timeline"),
-        job.actions_enabled ? jobSectionLink(job, "Revisar intervención", "intervention") : null],
+        job.actions_enabled ? interventionLink(job) : null],
       { class: "links meta" }),
     ]),
     badge(interventionType(job), jobTone(job)),
@@ -883,6 +897,8 @@ function interventionPanel(job, failed) {
         : compatible > 0 ? "Disponible (" + compatible + ")" : "Sin copias compatibles"],
     ]) : null,
     node("div", [
+      entry.head_conflict?.expected && entry.head_conflict?.observed ? github("Comparar head anterior y observado", "https://github.com/" + job.slug
+        + "/compare/" + entry.head_conflict.expected + "..." + entry.head_conflict.observed) : null,
       github("Comparar base y candidato", job.published_sha && job.published_sha === job.candidate_sha
         && "https://github.com/" + job.slug + "/compare/" + job.base_sha + "..." + job.candidate_sha),
       github("Revisar archivos del PR", job.pr?.url && job.pr.url + "/files"),
@@ -983,7 +999,9 @@ function decisionForm(job, offers) {
     controls.push(optionControl("sha", "Commit de resolución conservado",
       offer.commits.map(commit => [commit, commit]), offer.commits[0]));
   }
-  if (offer.kind === "accept_head") controls.push(fields([["Head observado", sha(offer.head)]]));
+  if (offer.kind === "accept_head") controls.push(
+    node("p", "El trabajo continuará con este commit y volverá a consultar el CI. Los resultados del commit anterior seguirán en el historial."),
+    fields([["Head observado", sha(offer.head)]]));
   if (offer.kind === "record_manual_merge") {
     controls.push(fields([["PR", offer.binding.pr], ["Base", sha(offer.binding.base)],
       ["Head", sha(offer.binding.head)], ["Alcance", offer.binding.scope], ["Política", offer.binding.policy]]));
@@ -1005,7 +1023,7 @@ function decisionForm(job, offers) {
     node("label", [confirm, offer.kind === "allow_paths"
       ? "Confirmo la autorización de todos los archivos enumerados"
       : "He revisado el contexto y confirmo la decisión"], { class: "confirm" }),
-    node("button", "Enviar decisión", { type: "submit" }),
+    node("button", label(decisionNames, offer.kind), { type: "submit", class: "primary-action" }),
   ], sending || submission || !coherent ? { disabled: "" } : {})], { class: "decision-form" });
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -1224,6 +1242,9 @@ function foldedPanel(title, children, id, disclosureID = id + "-content") {
 }
 
 function nextAction(job) {
+  if (job.intervention.pending && job.intervention.head_conflict) {
+    return "La rama del PR ha cambiado. Revisa y acepta el commit observado para que el trabajo pueda continuar.";
+  }
   if (job.intervention.pending) return job.intervention.reason || "Revisa el contexto y elige una acción para continuar.";
   if (job.state === "retry_wait") return "El controlador reintentará la etapa en la fecha programada.";
   if (job.state === "queued") return "El trabajo está esperando una plaza para empezar.";
@@ -1234,8 +1255,24 @@ function nextAction(job) {
 }
 
 function jobOverview(job, ci, latest) {
+  let intervention = null;
+  if (job.intervention.pending && job.actions_enabled) {
+    const pending = actionContext?.pending || receipt?.status === "accepted";
+    const button = node("button", pending ? "Ver decisión pendiente" : interventionLabel(job), {
+      type: "button", class: "primary-action", name: "review-intervention",
+    });
+    button.addEventListener("click", () => {
+      document.getElementById("tab-intervention").click();
+      const field = document.querySelector('#operator-actions textarea, #operator-actions input[name="token"]');
+      (field || document.getElementById("tab-intervention")).focus({ preventScroll: true });
+    });
+    intervention = node("div", [
+      node("p", pending ? "Hay una decisión pendiente de aplicación." : "Este trabajo necesita una decisión para continuar."), button,
+    ], { class: "intervention-prompt" });
+  }
   const panel = section("Situación actual", [
     node("p", nextAction(job), { class: "next-action" }),
+    intervention,
     node("div", [
       section("Estado del trabajo", [badge(label(states, job.state), jobTone(job)),
         job.stage ? node("p", label(roles, job.stage), { class: "meta" }) : null], "summary-card"),

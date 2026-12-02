@@ -60,7 +60,17 @@ class BrowserFixture(unittest.TestCase):
         form = self.page.locator("#operator-actions fieldset")
         form.get_by_role("textbox").fill(text)
         form.get_by_role("checkbox").check()
-        form.get_by_role("button", name="Enviar decisión").click()
+        form.locator('button[type="submit"]').click()
+
+    def head_conflict(self):
+        app = self.app
+        app.open_ci_pr()
+        worker.command(["git", "branch", "-f", "masf/issue-1", app.base], cwd=app.source)
+        app.prs[0]["head"]["sha"] = app.base
+        queue.save(app.worker.db, app.ci_job(), "needs_input", retry="pr_open",
+                   head_conflict={"expected": app.old_head, "observed": app.base},
+                   reason="Head inesperado. Revisa y acepta el commit observado para continuar.")
+        return app.old_head, app.base
 
     def applied(self, state):
         receipt = self.page.get_by_role("heading", name="Recibo de la decisión").locator("..")
@@ -97,6 +107,59 @@ class BrowserFixture(unittest.TestCase):
 class LocalDashboardBrowser(BrowserFixture):
     local_actions = True
 
+    def test_accept_head_button_reviews_submits_and_applies_the_observed_commit(self):
+        previous, observed = self.head_conflict()
+        app = self.app
+        sent = []
+        self.page.on("request", lambda request: sent.append(request) if request.method == "POST" else None)
+        self.dashboard("?job=123/1")
+        self.capture("39-intervencion-accion-resumen-1440")
+        self.page.get_by_role("button", name="Aceptar head", exact=True).click()
+        self.expect(self.page.get_by_role("tab", name="Intervención", exact=True)).to_have_attribute("aria-selected", "true")
+        form = self.page.locator("#operator-actions form")
+        self.expect(form.get_by_role("button", name="Aceptar head", exact=True)).to_be_visible()
+        self.expect(self.page.locator("#intervention")).to_contain_text(previous)
+        self.expect(self.page.locator("#intervention")).to_contain_text(observed)
+        self.expect(self.page.get_by_role("link", name="Comparar head anterior y observado", exact=True)).to_have_attribute(
+            "href", f"https://github.com/{app.job['slug']}/compare/{previous}...{observed}")
+        self.assertEqual(sent, [])
+        form.get_by_label("Motivo o evidencia").fill("He revisado los cambios del head observado")
+        form.get_by_role("button", name="Aceptar head", exact=True).click()
+        self.assertEqual(sent, [])
+        form.get_by_role("checkbox").check()
+        self.capture("37-aceptar-head-revision-1440")
+        form.get_by_role("button", name="Aceptar head", exact=True).click()
+        self.accepted()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].post_data_json["kind"], "accept_head")
+        self.assertEqual(sent[0].post_data_json["options"], {"sha": observed})
+        self.assertEqual(app.apply_pending(), 0)
+        self.applied("PR abierto")
+        current = app.ci_job()
+        self.assertEqual((current["state"], current["candidate"], current["published_head"]),
+                         ("pr_open", observed, observed))
+        self.assertIsNone(current["head_conflict"])
+        self.assertEqual(current["checks"], {})
+        self.assertEqual(current["review"], {})
+        self.assertEqual([item["kind"] for item in current["decisions"]], ["head"])
+        self.capture("38-aceptar-head-aplicado-1440")
+
+    def test_accept_head_rejects_a_commit_that_changes_after_review(self):
+        previous, observed = self.head_conflict()
+        app = self.app
+        self.dashboard("?job=123/1")
+        self.page.get_by_role("button", name="Aceptar head", exact=True).click()
+        form = self.page.locator("#operator-actions form")
+        form.get_by_label("Motivo o evidencia").fill("Revisión del commit observado")
+        form.get_by_role("checkbox").check()
+        worker.command(["git", "branch", "-f", "masf/issue-1", previous], cwd=app.source)
+        app.prs[0]["head"]["sha"] = previous
+        form.get_by_role("button", name="Aceptar head", exact=True).click()
+        self.expect(self.page.get_by_text("Cambió el estado o la procedencia del PR. Revisa el contexto.", exact=True)).to_be_visible()
+        self.assertEqual(app.ci_job()["published_head"], previous)
+        self.assertNotEqual(app.ci_job()["published_head"], observed)
+        self.assertEqual(app.worker.db.execute("SELECT count(*) FROM pending_actions").fetchone()[0], 0)
+
     def test_local_intervention_without_token(self):
         app = self.app
         app.scenario()
@@ -110,6 +173,7 @@ class LocalDashboardBrowser(BrowserFixture):
         self.page.on("request", record_action)
         self.dashboard("?job=" + JOB.removeprefix("/v1/jobs/") + "#intervention")
         self.expect(self.page.get_by_label("Respuesta", exact=True)).to_be_visible()
+        self.expect(self.page.locator('#operator-actions button[type="submit"]')).to_have_text("Responder pregunta")
         self.expect(self.page.get_by_label("Token del operador")).to_have_count(0)
         self.expect(self.page.get_by_role("button", name="Consultar acciones")).to_have_count(0)
         self.retry_after_lost_response("Para Ana")
@@ -123,6 +187,16 @@ class LocalDashboardBrowser(BrowserFixture):
 
 class ReadOnlyDashboardBrowser(BrowserFixture):
     read_only = True
+
+    def test_readonly_head_conflict_does_not_offer_an_execution_button(self):
+        self.head_conflict()
+        self.dashboard()
+        self.expect(self.page.get_by_role("link", name="Aceptar head", exact=False)).to_have_count(0)
+        self.dashboard("?job=123/1")
+        self.expect(self.page.get_by_role("button", name="Aceptar head", exact=True)).to_have_count(0)
+        self.page.get_by_role("tab", name="Intervención", exact=True).click()
+        self.expect(self.page.get_by_text("Acciones deshabilitadas en este servicio.")).to_be_visible()
+        self.expect(self.page.locator("#operator-actions form")).to_have_count(0)
 
     def test_observer_shows_evidence_without_offering_actions(self):
         self.app.scenario()
@@ -140,6 +214,15 @@ class ReadOnlyDashboardBrowser(BrowserFixture):
 
 
 class DashboardBrowser(BrowserFixture):
+    def test_accept_head_button_requires_the_configured_authentication(self):
+        self.head_conflict()
+        self.dashboard()
+        self.page.get_by_role("link", name="Aceptar head", exact=False).click()
+        self.expect(self.page.get_by_label("Token del operador")).to_be_visible()
+        self.expect(self.page.locator('#operator-actions button[type="submit"]')).to_have_text("Consultar acciones")
+        self.authenticate()
+        self.expect(self.page.locator('#operator-actions button[type="submit"]')).to_have_text("Aceptar head")
+
     def test_detail_tabs_show_one_panel_and_support_keyboard_history_and_deep_links(self):
         app = self.app
         app.open_ci_pr()

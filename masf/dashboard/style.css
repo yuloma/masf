@@ -149,6 +149,17 @@ h3 { font-size: 1rem; }
 .card-links { gap: .25rem .65rem; font-size: .79rem; }
 .card-links .meta { margin: 0; }
 .card-links a { display: inline-flex; align-items: center; min-height: 1.75rem; }
+.card-links .intervention-link, .intervention-link {
+  display: inline-flex; align-items: center; min-height: 2.4rem; padding: .3rem .6rem;
+  color: var(--attention); border: 1px solid #806347; border-radius: var(--radius); text-decoration: none;
+}
+.intervention-link:hover { background: #30271f; }
+.primary-action { color: var(--ink); background: #26324b; border-color: var(--accent); }
+.intervention-prompt {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem 1rem;
+  margin-block: 1rem; padding: .75rem; border-left: 3px solid var(--attention); background: #28221f;
+}
+.intervention-prompt p { margin: 0; }
 .jobs-list .job-card { padding: .9rem 1rem; }
 @media (min-width: 46rem) {
   .jobs-list .job-card {

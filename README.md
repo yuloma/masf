@@ -100,5 +100,6 @@ masf --config FILE resume OWNER/REPO#10 --record-manual-merge --evidence 'Base, 
 | Ver cómo se registran repositorios y se asignan proveedores | [Configuración de ejemplo](examples/factory.toml) |
 | Desplegar el controlador y configurar los servicios de un proyecto Docker | [Guía de Docker](docs/docker.md) · [Compose central](examples/docker/compose.yaml) · [Perfil de proyecto](examples/profiles/postgres.yaml) |
 | Implementar una capacidad y comprobar su aceptación | [Plan de implementación por incrementos](docs/implementacion.md) |
+| Evaluar las deficiencias de la fábrica y priorizar su evolución | [Análisis de MASF y tendencias de software factories · diciembre de 2026](docs/analisis-software-factory-2026-12.md) |
 | Instalar la primera versión y evaluar un PR real | [Protocolo de instalación y piloto](docs/piloto.md) |
 | Contribuir a la propia fábrica con un agente | [AGENTS.md](AGENTS.md) |

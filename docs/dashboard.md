@@ -156,3 +156,17 @@ resultados de los comandos configurados por el proyecto. La skill no añade
 controles ni umbrales por lenguaje. Los informes de controles centrales de
 versiones anteriores se mantienen como evidencia histórica; no se atribuyen a
 los checks actuales.
+
+## Administrar la configuración
+
+**Configuración** consulta los destinos, el límite global, los trabajos en ejecución y la instalación. Al habilitar la administración web, pulsa **Abrir edición** y autentícate cuando se solicite el token. Usa el permiso `configure`. Mantén las credenciales en los mecanismos privados de la instalación. [Arranque y permisos](observacion.md#administración-del-registro).
+
+Para dar de alta un destino, introduce `propietario/repositorio`, indica su etiqueta de admisión, configura sus checks y elige cuándo habilitarlo. **Comprobar acceso y rama** consulta GitHub. Si dejas vacía la rama, usa la predeterminada de GitHub. Los roles del repositorio heredan la asignación global cuando dejas su selección vacía. Las secciones avanzadas permiten elegir un perfil Compose previamente aprobado, configurar preparación, checks y protección, y editar la política de integración. Escribe comandos como listas JSON de argumentos, por ejemplo `[["make","test"]]`. Los checks son los aprobados por la aplicación.
+
+**Validar y revisar cambios** verifica el documento completo y muestra el alcance del guardado. **Guardar cambios** confirma la escritura. El panel conserva el borrador en memoria si la validación falla o si otro editor cambió el registro. Ante un conflicto, carga la revisión actual, revisa los campos que estás cambiando y vuelve a validar. Si se perdió la respuesta del guardado, **Reintentar el mismo envío** conserva la clave de la solicitud.
+
+La capacidad es global. El contador de plazas ocupadas mide las reservas vigentes de ejecución. Un PR abierto, la espera de un reintento o un bloqueo humano pueden permanecer sin consumir una plaza. Al bajar el límite por debajo de la ocupación, los workers actuales continúan y los nuevos esperan. La vista distingue el TOML guardado, la última revisión reconocida por el controlador y los cambios del observador que requieren reinicio. Un sondeo atrasado deja la última revisión visible con su fecha.
+
+Deshabilitar un destino suspende admisiones, despachos y sondeos ordinarios de PR de ese repositorio. Los workers ya iniciados siguen bajo las reglas de elegibilidad del motor. El controlador puede confirmar el resultado de una operación de integración ya iniciada. Rehabilitar conserva las identidades y el historial. Retirar la entrada requiere que hayan terminado los trabajos y operaciones, se hayan cerrado los PR vinculados y se hayan recuperado los recursos propios.
+
+El modelo solicitado es el alias que se pasa a la CLI. El modelo efectivo observado proviene de la evidencia de un intento y puede corresponder a una configuración anterior. La imagen global del runner y el pool de red se administran en el TOML privado. Los bloques disponibles corresponden al último diagnóstico conocido para ese pool.

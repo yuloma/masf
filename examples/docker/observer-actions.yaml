@@ -9,12 +9,6 @@ services:
       MASF_JOBS_DIR: "${MASF_JOBS_DIR:?Define MASF_JOBS_DIR}"
     volumes:
       - type: bind
-        source: "${MASF_OBSERVER_CONFIG_DIR:?Define MASF_OBSERVER_CONFIG_DIR}"
-        target: /etc/masf-installation
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
         source: "${MASF_STATE_DIR:?Define MASF_STATE_DIR}"
         target: /var/lib/masf
         read_only: false

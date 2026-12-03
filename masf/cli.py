@@ -1,5 +1,5 @@
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import getpass
 from datetime import datetime, timezone
 import fcntl
@@ -16,11 +16,12 @@ from pathlib import Path
 
 from . import ci, integration, network_pool, recovery, ub_mode
 from .actions import ActionError, Decisions, process_pending, recorded_question
-from .config import ConfigError, load, xdg
+from .config import ConfigError, load, load_revision, xdg
 from .evidence import UNKNOWN_PROVENANCE, historical_role, provenance
 from .observation_api import DEFAULT_PORT, port, serve as serve_observation
 from .observe import link_pull, load_row, observe
 from .queue import (
+    acknowledge_configuration,
     api,
     claim,
     connect,
@@ -250,7 +251,7 @@ def poll_ci_jobs(db, cfg):
             pr = ci.pull(job, lookup)
             if integration.confirm(db, job, pr):
                 continue
-            if job["state"] in TERMINAL:
+            if job["state"] in TERMINAL or job["slug"] not in active:
                 continue
             if pr["state"] != "open":
                 ci.validate(db, job, pr, set())
@@ -260,7 +261,7 @@ def poll_ci_jobs(db, cfg):
                 repo = integration.registry_for(cfg, job)
                 intervention = job.get("merge_intervention") or {}
                 prior = (job.get("integration_approval") or intervention).get("binding")
-                if prior and prior != integration.binding_for(job, pr, repo):
+                if prior and prior != integration.binding_for(job, pr, repo, cfg):
                     save(db, job, "pr_open", integration_approval=None, merge_intervention=None,
                          merge_evaluation=None, merge_waits=0, ci_retry_at=0,
                          reason="El contexto de integración cambió")
@@ -270,7 +271,7 @@ def poll_ci_jobs(db, cfg):
                     if not recovering:
                         previous = job.get("ci")
                         ci.observe_and_route(db, job, cfg, lookup)
-                        integration.schedule(db, job, pr, repo, previous)
+                        integration.schedule(db, job, pr, repo, previous, cfg)
                 elif job.get("ci_intervention") and not job.get("head_conflict"):
                     observation, _ = ci.observe(job, ci.expected_head(job), lookup)
                     observation = filtered(observation)
@@ -295,6 +296,14 @@ def poll_ci_jobs(db, cfg):
             break
     return errors
 
+
+@contextmanager
+def scan_admission(root, config, repo):
+    with (root / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = load(config)
+        # Recheck at insertion so a slow remote scan cannot admit stale work after a save.
+        yield cfg if repo in cfg["repositories"] else None
 
 def pending_jobs(db, cfg, running, limit):
     active = {repo["slug"] for repo in cfg["repositories"] if repo["enabled"]}
@@ -679,7 +688,7 @@ def main():
         root = xdg("STATE", ".local/state")
         db = connect(root)
         if args.cmd == "scan":
-            return bool(scan(cfg, db))
+            return bool(scan(cfg, db, admission=lambda repo: scan_admission(root, config, repo)))
         if args.cmd == "status":
             if not args.pr:
                 for row in db.execute("SELECT data FROM jobs ORDER BY rowid"):
@@ -784,7 +793,8 @@ def main():
                                 slug, number = args.target
                                 link_pr(db, cfg, f"{slug}#{number}", args.pr, args.head, args.evidence)
                             return 0
-                        cfg = load(config)
+                        cfg, config_revision = load_revision(config)
+                        acknowledge_configuration(db, config_revision, cfg["service"])
                         errors = tick(db, cfg, config, root, args.cmd == "run", workers)
                     except Exception as exc:
                         if args.cmd != "serve":

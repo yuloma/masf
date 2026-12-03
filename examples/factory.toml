@@ -102,3 +102,15 @@ protected_paths = [".github/workflows/**"]
 # Si el manifiesto YAML declara services, cada definición de servicio es una tabla.
 files = ["profiles/postgres.yaml"]
 service = "app"
+
+# Cambiar los ajustes del observador requiere reiniciarlo.
+# [observer.actions]
+# enabled = true
+# require_authentication = true
+
+# Habilita expresamente la administración web con el permiso configure.
+# El directorio privado del registro debe permitir sustituciones atómicas.
+# [observer.configuration]
+# enabled = true
+# Perfiles adicionales aprobados por el operador. Los actuales también se pueden seleccionar.
+# compose_profiles = [{ files = ["profiles/postgres.yaml"], service = "app" }]

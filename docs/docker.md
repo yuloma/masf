@@ -221,3 +221,13 @@ adaptador Python, y la skill no cambia los montajes, el directorio de trabajo,
 la red o los requisitos de construcción del perfil. Se mantienen los checks
 sobre base y candidato, el aislamiento, las reservas y la limpieza recuperable.
 [Comportamiento y aceptación](implementacion.md#instrucciones-ub-mode-y-comprobaciones-de-cada-aplicación).
+
+## Montar el registro para administración web
+
+El controlador lee el directorio privado de la instalación en `/etc/masf`. El observador base usa el directorio indicado en `MASF_OBSERVER_CONFIG_DIR` y selecciona el archivo con `MASF_OBSERVER_CONFIG_NAME` (por defecto, `pilot.toml`). Sustituye la antigua variable de montaje de archivo `MASF_OBSERVER_CONFIG` por esas dos variables. Usar montajes de directorio permite que ambos procesos vean la sustitución atómica del TOML.
+
+Para conceder escritura, usa `observer.yaml`, `observer-actions.yaml` y finalmente `observer-configuration.yaml`. Añade `observer-authentication.yaml` si la instalación requiere token. Valida la composición con `docker compose config --quiet` usando todos los archivos seleccionados antes de recrear el observador. Arranca el observador autorizado con el UID propietario del registro y conserva el directorio dedicado al TOML y sus perfiles aprobados. Los demás observadores y el controlador conservan montajes de solo lectura del registro. Provisiona el token de lectura de GitHub y las credenciales del operador por los mecanismos privados descritos para cada modo.
+
+El observador conserva la raíz de solo lectura, la escucha en loopback y las restricciones de privilegios. El socket permanece en el controlador. Agentes y checks siguen recibiendo los montajes de trabajo y de evidencia que les corresponden. Los montajes de registro, estado, autenticación de la administración y socket quedan fuera de esos contenedores. Para el equivalente nativo, ejecuta el observador con el UID autorizado para sustituir el TOML y conserva el resto del aislamiento.
+
+[Manifiestos y arranque del observador](observacion.md#despliegue-en-docker).

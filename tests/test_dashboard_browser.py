@@ -18,12 +18,14 @@ from tests.test_dashboard import JOB, TOKEN, create_fixture
 class BrowserFixture(unittest.TestCase):
     local_actions = False
     read_only = False
+    configuration = False
 
     def setUp(self):
         from playwright.sync_api import expect, sync_playwright
 
         self.expect = expect
-        self.app = create_fixture(self, local=self.local_actions, read_only=self.read_only)
+        self.app = create_fixture(self, local=self.local_actions, read_only=self.read_only,
+                                  configuration=self.configuration)
         self.origin = f"http://127.0.0.1:{self.app.port}"
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
@@ -827,6 +829,89 @@ class DashboardBrowser(BrowserFixture):
         self.page.locator("#ci-details > summary").click()
         self.expect(self.page.get_by_role("heading", name="Head histórico").first).to_be_visible()
         self.capture("16-ci-reparado")
+
+
+class ConfigurationBrowser(BrowserFixture):
+    local_actions = True
+    configuration = True
+
+    def open_editor(self):
+        self.dashboard()
+        self.page.get_by_role("link", name="Configuración", exact=True).click()
+        self.page.get_by_role("button", name="Abrir edición").click()
+        self.expect(self.page.get_by_role("heading", name="Editar configuración")).to_be_focused()
+
+    def test_add_validate_diagnose_enable_and_observe_application(self):
+        self.open_editor()
+        slug = "example-org/second"
+        self.page.get_by_label("Nuevo repositorio (propietario/repositorio)").fill(slug)
+        self.page.get_by_role("button", name="Añadir repositorio").click()
+        repo = self.page.locator("form details").filter(has=self.page.get_by_text(slug, exact=True)).first
+        repo.get_by_label("Etiqueta de admisión").fill("masf:ready")
+        repo.get_by_label("Habilitado", exact=True).check()
+        with patch("masf.queue.api", side_effect=[{"default_branch": "release"}, {"name": "release"}]):
+            repo.get_by_role("button", name="Comprobar acceso y rama").click()
+            self.expect(repo.get_by_text("Acceso y rama confirmados · release")).to_be_visible()
+        repo.get_by_text("Entorno y comprobaciones", exact=True).click()
+        checks = repo.get_by_label("Checks (listas JSON de argumentos)")
+        checks.fill('["make","test"]')
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        self.expect(checks).to_have_attribute("aria-invalid", "true")
+        self.expect(checks).to_be_focused()
+        self.expect(checks).to_have_value('["make","test"]')
+        checks.fill('[["make","test"]]')
+        self.page.get_by_label("Trabajos simultáneos").fill("3")
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        self.expect(self.page.get_by_role("heading", name="Resumen antes de guardar")).to_be_visible()
+        self.page.get_by_role("button", name="Guardar cambios").click()
+        self.expect(self.page.get_by_role("heading", name=slug)).to_be_visible()
+        self.expect(self.page.get_by_text("Guardada, aplicación sin confirmar")).to_be_visible()
+        from masf.config import load_revision
+        config = self.app.root / "factory.toml"
+        cfg, revision = load_revision(config)
+        queue.acknowledge_configuration(self.app.worker.db, revision, cfg["service"])
+        self.refresh()
+        self.expect(self.page.get_by_text("Aplicada por el controlador")).to_be_visible()
+
+        for enabled in (False, True):
+            self.page.get_by_role("heading", name="Editar configuración").wait_for()
+            self.page.locator("form summary").filter(has_text=slug).click()
+            editor = self.page.locator("form details").filter(has=self.page.get_by_text(slug, exact=True)).first
+            editor.get_by_label("Habilitado", exact=True).set_checked(enabled)
+            self.page.get_by_role("button", name="Validar y revisar cambios").click()
+            with self.page.expect_response("**/v1/configuration/edit") as reloaded:
+                self.page.get_by_role("button", name="Guardar cambios").click()
+            self.assertEqual(reloaded.value.status, 200)
+            cfg, _ = load_revision(config)
+            self.assertEqual(next(repo["enabled"] for repo in cfg["repositories"] if repo["slug"] == slug), enabled)
+
+    def test_external_edit_conflicts_and_preserves_draft(self):
+        self.open_editor()
+        limit = self.page.get_by_label("Trabajos simultáneos")
+        limit.fill("3")
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        save = self.page.get_by_role("button", name="Guardar cambios")
+        self.expect(save).to_be_visible()
+        with (self.app.root / "factory.toml").open("a") as source:
+            source.write("# external edit\n")
+        save.click()
+        self.expect(self.page.get_by_text("El TOML cambió.", exact=False)).to_be_visible()
+        self.expect(limit).to_have_value("3")
+        self.page.get_by_role("button", name="Cargar revisión actual y conservar el borrador").click()
+        self.expect(limit).to_have_value("3")
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        self.expect(save).to_be_visible()
+
+
+class ConfigurationPermissionsBrowser(BrowserFixture):
+    configuration = True
+
+    def test_intervention_credential_cannot_open_editor(self):
+        self.dashboard("?view=configuration")
+        self.page.get_by_label("Token del operador").fill(TOKEN)
+        self.page.get_by_role("button", name="Abrir edición").click()
+        self.expect(self.page.get_by_text("La credencial carece del permiso requerido.")).to_be_visible()
+        self.expect(self.page.get_by_role("heading", name="Editar configuración")).to_have_count(0)
 
 
 if __name__ == "__main__":

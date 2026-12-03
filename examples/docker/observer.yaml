@@ -2,7 +2,7 @@ services:
   observer:
     image: "${MASF_CONTROLLER_IMAGE:-masf-controller:pilot}"
     pull_policy: never
-    command: ["--config", "/etc/masf/config.toml", "observe-api", "--port", "${MASF_OBSERVER_PORT:-8765}", "--read-only"]
+    command: ["--config", "/etc/masf-installation/${MASF_OBSERVER_CONFIG_NAME:-pilot.toml}", "observe-api", "--port", "${MASF_OBSERVER_PORT:-8765}", "--read-only"]
     init: true
     restart: unless-stopped
     network_mode: host
@@ -15,8 +15,8 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - type: bind
-        source: "${MASF_OBSERVER_CONFIG:?Define MASF_OBSERVER_CONFIG}"
-        target: /etc/masf/config.toml
+        source: "${MASF_OBSERVER_CONFIG_DIR:?Define MASF_OBSERVER_CONFIG_DIR}"
+        target: /etc/masf-installation
         read_only: true
         bind:
           create_host_path: false

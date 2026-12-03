@@ -305,3 +305,11 @@ reanudación de un fallo heredado conserva candidato, ronda e informes y reutili
 los checks propios vigentes después de un reinicio. `doctor` con configuración
 heredada no llama a controles retirados. Ejecuta también la suite completa, la
 validación TOML, `doctor --offline` y el smoke Docker cuando exista Engine.
+
+## I5 · Configuración del dashboard
+
+1. Registrar, diagnosticar, validar y habilitar un segundo repositorio desde el dashboard. Comprobar herencia, identidad con números de issue coincidentes, deshabilitación y rehabilitación. Verificar los impedimentos de retirada sin borrar historial.
+2. Con repositorios Git temporales y GitHub y proveedores de prueba, observar dos reservas reales simultáneas con límite 2 y un tercero en espera. Repetir con límite 1, cambiar el límite con workers activos y comprobar reservas vigentes y vencidas al reabrir el estado. Confirmar que sondeos e intervenciones no ocupan plazas de ejecución.
+3. Probar errores por campo, permisos, origen, revisiones concurrentes, ediciones externas, interrupciones de guardado y reintento del mismo recibo. Confirmar que guardar y validar no arrancan checks ni proveedores. Comparar lo guardado con la revisión reconocida por el controlador y la evidencia histórica de los intentos.
+4. Ejecutar `make test` y la aceptación de navegador con `MASF_DASHBOARD_BROWSER=1 python3 -m unittest tests.test_dashboard_browser -v`. Revisar los ejemplos con `make check` y `python3 -m masf.cli --config examples/factory.toml doctor --offline`.
+5. Validar los manifiestos con `docker compose config --quiet` para cada modo. En un Engine aprobado, ejecutar la aceptación `tests.test_observation_api.ObserverEngine` con la imagen local, `make test-engine` y `bash examples/docker/smoke-profile.sh`. Verificar que la escritura del registro solo se concede al observador autorizado y que los agentes y checks conservan su aislamiento.

@@ -508,7 +508,7 @@ class Decisions:
                 updates.update(merge_evaluation=None, merge_waits=0, merge_ci_waits=None,
                                merge_intervention=None, integration_approval=None)
             case "record_manual_merge":
-                binding = integration.binding_for(job, pr, repo)
+                binding = integration.binding_for(job, pr, repo, self.cfg)
                 if (binding != offer["binding"]
                         or integration.references(job, self.lookup) != (binding["base"], binding["head"])):
                     raise stale("Cambió la base, el head, el alcance o la política de integración.")
@@ -729,6 +729,7 @@ class Actions:
         self.root, self.config = root, config
         self.origin = LOCAL_ORIGIN if token_file is None else "api"
         self.operator, self.token = LOCAL_OPERATOR, None
+        self.permissions = {"intervene", "configure"}
         if token_file is not None:
             self.read_credentials(token_file)
 
@@ -751,18 +752,14 @@ class Actions:
         if token in operator:
             raise ValueError("Identidad de operador inválida")
         permissions = credentials.get("permissions", ["intervene"])
-        if not isinstance(permissions, list) or any(value != "intervene" for value in permissions):
+        if not isinstance(permissions, list) or any(value not in ("intervene", "configure") for value in permissions):
             raise ValueError("Permisos de acciones inválidos")
         self.operator, self.token = operator, token
-        self.can_intervene = "intervene" in permissions
+        self.permissions = set(permissions)
         self.authorization = hashlib.sha256(("Bearer " + token).encode()).digest()
 
-    def authorize(self, headers, host):
-        origins = headers.get_all("Origin") or []
-        fetch_sites = headers.get_all("Sec-Fetch-Site") or []
-        if ((origins and origins != ["http://" + host])
-                or fetch_sites not in ([], ["same-origin"], ["none"])):
-            raise ActionError(403, "invalid_origin", "Origen de la solicitud inválido")
+    def authorize(self, headers, host, permission="intervene"):
+        self.authorize_origin(headers, host)
         if self.token is None:
             return
         values = headers.get_all("Authorization") or []
@@ -770,8 +767,16 @@ class Actions:
             hashlib.sha256(values[0].encode()).digest(), self.authorization
         ):
             raise ActionError(401, "authentication_required", "Token de operador inválido")
-        if not self.can_intervene:
-            raise ActionError(403, "insufficient_permissions", "La credencial carece del permiso de intervención.")
+        if permission not in self.permissions:
+            raise ActionError(403, "insufficient_permissions", "La credencial carece del permiso requerido.")
+
+    @staticmethod
+    def authorize_origin(headers, host):
+        origins = headers.get_all("Origin") or []
+        fetch_sites = headers.get_all("Sec-Fetch-Site") or []
+        if ((origins and origins != ["http://" + host])
+                or fetch_sites not in ([], ["same-origin"], ["none"])):
+            raise ActionError(403, "invalid_origin", "Origen de la solicitud inválido")
 
     def decisions(self):
         return Decisions(self.root, load(self.config), self.operator, self.origin)

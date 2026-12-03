@@ -30,7 +30,8 @@ OPERATOR = "Operadora de prueba"
 
 
 class DashboardFixture:
-    def start_dashboard(self, *, local=False, permissions=None, operator=OPERATOR, read_only=False):
+    def start_dashboard(self, *, local=False, permissions=None, operator=OPERATOR, read_only=False,
+                        configuration=False):
         config = self.root / "factory.toml"
         global_config, repo, _ = factory.CONFIG.read_text().split("[[repositories]]", 2)
         config.write_text(global_config + "[[repositories]]" + repo.replace("enabled = false", "enabled = true"))
@@ -44,6 +45,9 @@ class DashboardFixture:
             auth.write_text(json.dumps({"operator": operator, "token": TOKEN,
                                         "permissions": ["intervene"] if permissions is None else permissions}))
             token_file = auth
+        if configuration:
+            with config.open("a") as source:
+                source.write("\n[observer.configuration]\nenabled = true\n")
         for patcher in (patch("masf.queue.api", lambda *args, **kwargs: worker.api(*args, **kwargs)),
                         patch.dict(os.environ, {"MASF_JOBS_DIR": str(self.root / "jobs")})):
             patcher.start()

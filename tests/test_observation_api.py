@@ -21,6 +21,7 @@ from masf import cli, observe, queue
 from masf.evidence import digest, explanation, model
 from masf.observation_api import DEFAULT_PORT, ObservationServer, connect_readonly
 from masf.system import ProcessError, command, docker_env
+from tests.test_config import CONFIG as FULL_CONFIG
 from tests.test_observation import BASE, CANDIDATE, NEW_HEAD, PILOT_HEAD, REPO, SLUG
 from tests.test_observation import GitHub, check, job, pull, run
 
@@ -217,7 +218,7 @@ class ObservationAPI(unittest.TestCase):
         self.assertEqual(service["cap_drop"], ["ALL"])
         self.assertIn("no-new-privileges:true", service["security_opt"])
         self.assertEqual(set(service["environment"]), {"XDG_STATE_HOME", "PYTHONDONTWRITEBYTECODE"})
-        self.assertEqual({mount["target"] for mount in service["volumes"]}, {"/etc/masf/config.toml", "/var/lib/masf"})
+        self.assertEqual({mount["target"] for mount in service["volumes"]}, {"/etc/masf-installation", "/var/lib/masf"})
         self.assertTrue(all(mount["read_only"] for mount in service["volumes"]))
 
     def test_observer_action_overrides_only_add_required_access(self):
@@ -229,9 +230,15 @@ class ObservationAPI(unittest.TestCase):
         self.assertEqual(set(actions), {"command", "environment", "volumes"})
         self.assertEqual(set(actions["environment"]), {"HOME", "GH_TOKEN", "GH_NO_UPDATE_NOTIFIER", "MASF_JOBS_DIR"})
         mounts = {mount["target"]: mount for mount in actions["volumes"]}
-        self.assertEqual(set(mounts), {"/var/lib/masf", "/etc/masf-installation", actions["environment"]["MASF_JOBS_DIR"]})
+        self.assertEqual(set(mounts), {"/var/lib/masf", actions["environment"]["MASF_JOBS_DIR"]})
         self.assertFalse(mounts.pop("/var/lib/masf")["read_only"])
         self.assertTrue(all(mount["read_only"] for mount in mounts.values()))
+        editing = override("observer-configuration.yaml")
+        self.assertEqual(set(editing), {"volumes"})
+        config, = editing["volumes"]
+        self.assertEqual(config["target"], "/etc/masf-installation")
+        self.assertFalse(config["read_only"])
+        self.assertFalse(config["bind"]["create_host_path"])
         auth = override("observer-authentication.yaml")
         self.assertEqual(set(auth), {"command", "volumes"})
         token, = auth["volumes"]
@@ -543,7 +550,7 @@ class ObservationAPI(unittest.TestCase):
                      "requires an approved local Engine and observer image")
 class ObserverEngine(unittest.TestCase):
     def test_compose_modes_preserve_observer_isolation(self):
-        for mode in ("disabled", "local", "authenticated"):
+        for mode in ("disabled", "local", "authenticated", "configure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="masf-observer-") as directory:
                 self.check_mode(Path(directory), mode)
 
@@ -556,7 +563,10 @@ class ObserverEngine(unittest.TestCase):
         settings = "enabled = true"
         if mode != "authenticated":
             settings += "\nrequire_authentication = false"
-        config.write_text(CONFIG + "\n[observer.actions]\n" + settings + "\n")
+        registry = "".join(FULL_CONFIG.values()) if mode == "configure" else CONFIG
+        config.write_text(registry + "\n[observer.actions]\n" + settings + "\n"
+                          + ("[observer.configuration]\nenabled = true\n" if mode == "configure" else ""))
+        config.chmod(0o600)
         with closing(queue.connect(state)) as db, db:
             db.execute("INSERT INTO jobs VALUES (?,?,?,?,?)",
                        (7, 10, SLUG, "queued", json.dumps({
@@ -568,16 +578,19 @@ class ObserverEngine(unittest.TestCase):
         args = ["docker", "compose", "--env-file", "/dev/null", "-p", "masf-observer-" + uuid.uuid4().hex,
                 "-f", str(PROJECT / "examples/docker/observer.yaml")]
         env = docker_env() | {
-            "MASF_STATE_DIR": str(state), "MASF_OBSERVER_CONFIG": str(config),
+            "MASF_STATE_DIR": str(state), "MASF_OBSERVER_CONFIG_DIR": str(config_dir),
+            "MASF_OBSERVER_CONFIG_NAME": config.name,
             "MASF_UID": str(os.getuid()), "MASF_GID": str(os.getgid()), "MASF_OBSERVER_PORT": str(port),
             "MASF_CONTROLLER_IMAGE": os.environ["MASF_TEST_OBSERVER_IMAGE"],
         }
-        mounts = {"/etc/masf/config.toml": False, "/var/lib/masf": mode != "disabled"}
+        mounts = {"/etc/masf-installation": False, "/var/lib/masf": mode != "disabled"}
         if mode != "disabled":
             args += ["-f", str(PROJECT / "examples/docker/observer-actions.yaml")]
-            env |= {"MASF_OBSERVER_CONFIG_DIR": str(config_dir), "MASF_OBSERVER_CONFIG_NAME": config.name,
-                    "MASF_JOBS_DIR": str(jobs), "GH_TOKEN": "fixture-only"}
-            mounts |= {str(jobs): False, "/etc/masf-installation": False}
+            env |= {"MASF_JOBS_DIR": str(jobs), "GH_TOKEN": "fixture-only"}
+            mounts[str(jobs)] = False
+        if mode == "configure":
+            args += ["-f", str(PROJECT / "examples/docker/observer-configuration.yaml")]
+            mounts["/etc/masf-installation"] = True
         if mode == "authenticated":
             args += ["-f", str(PROJECT / "examples/docker/observer-authentication.yaml")]
             auth = directory / "operator.json"
@@ -605,7 +618,22 @@ class ObserverEngine(unittest.TestCase):
             self.assertFalse(names - {"PATH", "HOME", "HOSTNAME", "XDG_STATE_HOME", "PYTHONDONTWRITEBYTECODE",
                                       "GH_TOKEN", "GH_NO_UPDATE_NOTIFIER", "MASF_JOBS_DIR"})
             self.assertEqual("GH_TOKEN" in names, mode != "disabled")
-            self.assertEqual(self.wait_for_observer(port)["actions_mode"], mode)
+            self.assertEqual(self.wait_for_observer(port)["actions_mode"], "local" if mode == "configure" else mode)
+            code, _, body = request(port, "/v1/configuration")
+            self.assertEqual(code, 200, body)
+            configuration = json.loads(body)["data"]
+            self.assertEqual(configuration["access"]["writable"], mode == "configure")
+            if mode == "configure":
+                draft = {"revision": configuration["revision"], "changes": {"service": {"max_parallel_jobs": 3}}}
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+                    connection.request("POST", "/v1/configuration/save", json.dumps(draft), headers={
+                        "Content-Type": "application/json", "Idempotency-Key": "compose-edit-fixture",
+                    })
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200, response.read())
+                from masf.config import load
+                self.assertEqual(load(config)["service"]["max_parallel_jobs"], 3)
+                self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             with closing(socket.socket()) as probe:
                 probe.settimeout(1)
                 self.assertNotEqual(probe.connect_ex(("127.0.0.2", port)), 0)

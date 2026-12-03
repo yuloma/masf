@@ -13,10 +13,10 @@ from importlib.resources import files
 from itertools import islice
 from urllib.parse import parse_qsl
 
-from . import ci, recovery
+from . import ci, configuration, recovery
 from . import observation_data as public
 from .actions import ActionError, Actions
-from .config import ConfigError, required, table
+from .config import ConfigError, observer_settings, required
 from .evidence import digest
 from .queue import connect, decision_details, revision, revision_event
 
@@ -35,6 +35,7 @@ DASHBOARD_ASSETS = {
     "/dashboard/": ("index.html", "text/html"),
     "/dashboard/style.css": ("style.css", "text/css"),
     "/dashboard/app.js": ("app.js", "text/javascript"),
+    "/dashboard/configuration.js": ("configuration.js", "text/javascript"),
 }
 
 
@@ -50,6 +51,9 @@ def missing():
 def invalid():
     return RequestError(400, "invalid_request", "Ruta, filtro o paginación inválidos")
 
+
+def reject_json_constant(_):
+    raise ValueError("Invalid JSON constant")
 
 def positive(value, *, zero=False):
     if not re.fullmatch(r"[0-9]{1,18}", value) or int(value) < (0 if zero else 1):
@@ -72,16 +76,11 @@ def read_registry(path):
 
 
 def action_mode(cfg, token_file, *, read_only=False):
-    observer = table(cfg.get("observer", {}), "observer")
-    required(set(observer) <= {"actions"}, "observer", "opción desconocida")
+    settings = observer_settings(cfg).get("actions", {})
     field = "observer.actions"
-    settings = table(observer.get("actions", {}), field)
-    required(set(settings) <= {"enabled", "require_authentication"}, field, "opción desconocida")
     has_token = token_file is not None
     enabled = settings.get("enabled", has_token)
     authenticated = settings.get("require_authentication", True)
-    required(type(enabled) is bool, field + ".enabled", "se requiere un booleano")
-    required(type(authenticated) is bool, field + ".require_authentication", "se requiere un booleano")
     if read_only:
         required(not has_token, "observe-api", "--read-only es incompatible con --actions-token-file")
         return "disabled"
@@ -113,6 +112,7 @@ def registry(cfg):
             raise ConfigError("El registro de observación contiene un repositorio duplicado")
         visible[key] = public.fields(repo, "slug enabled label base_branch")
     return visible, {"service": {
+        "max_parallel_jobs": service.get("max_parallel_jobs"),
         "max_build_rounds": service.get("max_build_rounds"),
         "poll_seconds": service.get("poll_seconds"),
         "max_ci_technical_retries": service.get("max_ci_technical_retries", 2),
@@ -734,6 +734,16 @@ class ObservationHandler(BaseHTTPRequestHandler):
                           "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
                 self.send_content(200, data, media_type, policy, head)
                 return
+            if path in ("/v1/configuration", "/v1/configuration/edit"):
+                if query:
+                    raise invalid()
+                editable = path.endswith("/edit")
+                if editable:
+                    self.configuration_access(host)
+                with closing(connect_readonly(self.server.root)) as db:
+                    data = self.server.configuration.view(db, editable=editable)
+                self.respond(200, {"data": data}, head=head)
+                return
             segments = path.split("/")
             if len(segments) < 3 or segments[:2] != ["", "v1"] or not all(
                 IDENT.fullmatch(segment) for segment in segments[2:]
@@ -760,7 +770,10 @@ class ObservationHandler(BaseHTTPRequestHandler):
                                actions_mode=self.server.actions_mode)
             self.respond(200, payload, head=head)
         except (RequestError, ActionError) as exc:
-            self.respond(exc.status, {"error": {"code": exc.code, "message": exc.message}}, head=head)
+            error = {"code": exc.code, "message": exc.message}
+            if hasattr(exc, "field"):
+                error["field"] = exc.field
+            self.respond(exc.status, {"error": error}, head=head)
         except (sqlite3.Error, ConfigError, OSError, RuntimeError):
             self.respond(503, {"error": {"code": "unavailable", "message": "Datos de observación no disponibles"}},
                          head=head)
@@ -784,36 +797,71 @@ class ObservationHandler(BaseHTTPRequestHandler):
             return (positive(repo), positive(number)), identifier
         return None
 
+    def json_body(self, maximum):
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.headers.get("Transfer-Encoding") or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,7}", lengths[0])
+                or not 0 < int(lengths[0]) <= maximum
+                or len(self.headers.get_all("Content-Type") or []) != 1
+                or self.headers.get_content_type() != "application/json"):
+            raise invalid()
+        try:
+            return json.loads(self.rfile.read(int(lengths[0])), parse_constant=reject_json_constant)
+        except (ValueError, RecursionError):
+            raise invalid() from None
+
+    def request_key(self):
+        keys = self.headers.get_all("Idempotency-Key") or []
+        if len(keys) != 1:
+            raise invalid()
+        return keys[0]
+
+    def configuration_access(self, host):
+        Actions.authorize_origin(self.headers, host)
+        status = self.server.configuration.access_status()
+        if not status["writable"]:
+            raise RequestError(403, "configuration_disabled", status["reason"])
+        self.server.actions.authorize(self.headers, host, "configure")
+
+    def configuration_post(self, host, operation):
+        self.configuration_access(host)
+        payload = self.json_body(262144)
+        service = self.server.configuration
+        if operation == "diagnose":
+            return service.diagnose(payload)
+        if operation == "validate":
+            with closing(connect_readonly(self.server.root)) as db:
+                return service.preview(db, payload)
+        with closing(connect(self.server.root)) as db:
+            return service.save(db, payload, self.request_key(), self.server.actions.operator,
+                                self.server.actions.origin)
+
     def do_POST(self):
-        if self.server.actions is None:
+        configuration_route = re.fullmatch(r"/v1/configuration/(validate|save|diagnose)", self.path)
+        if self.server.actions is None and not configuration_route:
             return self.reject_method()
         try:
             host = self.local_host()
+            if configuration_route:
+                data = self.configuration_post(host, configuration_route[1])
+                self.respond(200, {"data": data})
+                return
             route = self.action_route(self.path)
             if not route or route[1]:
                 raise missing()
             identity, _ = route
             self.server.actions.authorize(self.headers, host)
-            lengths = self.headers.get_all("Content-Length") or []
-            if (self.headers.get("Transfer-Encoding") or len(lengths) != 1
-                    or not re.fullmatch(r"[0-9]{1,5}", lengths[0])
-                    or not 0 < int(lengths[0]) <= 16384
-                    or len(self.headers.get_all("Content-Type") or []) != 1
-                    or self.headers.get_content_type() != "application/json"):
-                raise invalid()
-            keys = self.headers.get_all("Idempotency-Key") or []
-            if len(keys) != 1:
-                raise invalid()
-            try:
-                payload = json.loads(self.rfile.read(int(lengths[0])))
-            except (ValueError, RecursionError):
-                raise invalid() from None
-            receipt = self.server.actions.submit(identity, keys[0], payload)
+            payload = self.json_body(16384)
+            receipt = self.server.actions.submit(identity, self.request_key(), payload)
             self.respond(202 if receipt["status"] == "accepted" else 200, {"data": receipt})
         except (RequestError, ActionError) as exc:
-            self.respond(exc.status, {"error": {"code": exc.code, "message": exc.message}})
-        except (sqlite3.Error, ConfigError, OSError, RuntimeError, ValueError, KeyError, TypeError):
-            self.respond(503, {"error": {"code": "unavailable", "message": "No se pudo confirmar la decisión. Reintenta el mismo envío."}})
+            error = {"code": exc.code, "message": exc.message}
+            if hasattr(exc, "field"):
+                error["field"] = exc.field
+            self.respond(exc.status, {"error": error})
+        except (sqlite3.Error, ConfigError, OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError):
+            self.respond(503, {"error": {"code": "unavailable",
+                          "message": "No se pudo confirmar la solicitud. Reintenta el mismo envío."}})
 
     def __getattr__(self, name):
         if name.startswith("do_"):
@@ -839,6 +887,17 @@ class ObservationServer(ThreadingHTTPServer):
         if self.actions is not None:
             with closing(connect(root)):
                 pass
+        enabled = configuration.settings(cfg).get("enabled", False)
+        reason = ("El observador está en modo de solo lectura." if self.actions is None else
+                  "La administración web está deshabilitada en la instalación." if not enabled else None)
+        access = {"writable": reason is None, "reason": reason, "actions_mode": self.actions_mode,
+                  "requires_authentication": self.actions_mode == "authenticated",
+                  "observer_settings": cfg.get("observer", {})}
+        self.configuration = configuration.Configuration(
+            config, root, access,
+            lambda value: action_mode(value, actions_token_file, read_only=read_only),
+            self.actions.redact if self.actions is not None else lambda value: value,
+        )
         super().__init__(("127.0.0.1", listen_port), ObservationHandler)
 
 

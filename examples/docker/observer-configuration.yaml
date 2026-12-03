@@ -1,0 +1,10 @@
+# Add after observer-actions.yaml only for the authorized configuration observer.
+services:
+  observer:
+    volumes:
+      - type: bind
+        source: "${MASF_OBSERVER_CONFIG_DIR:?Define MASF_OBSERVER_CONFIG_DIR}"
+        target: /etc/masf-installation
+        read_only: false
+        bind:
+          create_host_path: false

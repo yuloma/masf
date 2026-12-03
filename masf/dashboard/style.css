@@ -281,3 +281,43 @@ summary { color: var(--accent); font-weight: 690; padding: .3rem 0; }
   .detail-nav button { padding-inline: .5rem; }
   .panel, .attempt, .snapshot { padding: .75rem; }
 }
+
+.configuration-editor fieldset {
+  margin-block: 1rem;
+  min-inline-size: 0;
+}
+
+.configuration-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: .75rem;
+  margin-block: .75rem;
+}
+
+.configuration-editor label {
+  display: grid;
+  align-content: start;
+  gap: .25rem;
+  min-inline-size: 0;
+}
+
+.configuration-editor textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.configuration-editor input:not([type="checkbox"]), .configuration-editor select {
+  width: 100%;
+  min-width: 0;
+}
+
+.configuration-editor .error:empty { display: none; }
+.configuration-editor .configuration-checkbox {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+}
+.configuration-checkbox .meta, .configuration-checkbox .error { grid-column: 1 / -1; }
+
+.configuration-editor [aria-invalid="true"] {
+  outline: 2px solid currentColor;
+}

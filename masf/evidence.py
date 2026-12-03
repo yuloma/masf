@@ -50,6 +50,10 @@ def provenance(cfg, job):
     return revisions() | {"configuration": filtered(config)}
 
 
+def provider_configuration(cfg, repo, role):
+    provider = repo.get("routing", {}).get(role)
+    return digest([provider, cfg.get("providers", {}).get(provider)])
+
 def model(requested=None, *, applicable=True):
     return {"requested": requested, "effective": None, "source": None,
             "availability": "unknown" if applicable else "not_applicable"}

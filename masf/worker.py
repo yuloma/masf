@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from . import checks, ci, integration, providers, ub_mode
-from .evidence import agent_explanation, digest, explanation, model, provenance, timestamp, usage, write_artifact
+from .evidence import (agent_explanation, digest, explanation, model, provenance,
+                       provider_configuration, timestamp, usage, write_artifact)
 from .network_pool import NetworkFailure, Reservations
 from .queue import api, interrupt_stages, latest, lease_active, record_stage, require_lease, retry_delay, save, stage_attempts
 from .recovery import BudgetExhausted, RecoverableFailure, limit, reserve, wait
@@ -193,11 +194,20 @@ class Worker:
     def test(self, sha, *, registry=None):
         repo = self.job["repo"]
         current = self.registry_entry()
-        # Reuse private argv values from the registry only when the saved command still matches.
-        repo = registry if registry is not None else repo | {
-            key: current[key] for key in ("setup", "checks")
-            if key in current and filtered(current[key]) == repo[key]
-        }
+        if registry is not None:
+            repo = registry
+        else:
+            repo = repo.copy()
+            admitted_commands = self.job.get("command_digests", {})
+            for key in ("setup", "checks"):
+                snapshot = repo[key]
+                if "[redacted]" not in repr(snapshot):
+                    continue
+                restored = current.get(key)
+                if (filtered(restored) != snapshot or
+                        (key in admitted_commands and digest(restored) != admitted_commands[key])):
+                    raise ValueError(f"No se pueden restaurar los argumentos privados de {key} de la admisión")
+                repo[key] = restored
         folder = self.evidence / uuid.uuid4().hex
         artifact = str(folder.relative_to(self.evidence) / "checks.json")
         with self.stage("checks", sha, commands=repo["setup"] + repo["checks"],
@@ -241,6 +251,8 @@ class Worker:
         execution_job = job if registry is None else job | {"repo": registry}
         provider = execution_job["repo"]["routing"][role]
         settings = self.cfg if configuration is None else configuration
+        if settings["providers"].get(provider, {}).get("enabled") is False:
+            raise ValueError(f"El proveedor {provider} de {role} está deshabilitado")
         timeout = (job.get("stage_timeouts") or {}).get(role)
         if timeout is not None:
             settings = settings | {"service": settings["service"] | {"step_timeout_seconds": timeout}}
@@ -323,7 +335,8 @@ class Worker:
                 role, result["result"], stage["explanation"]["evidence"], {"criteria": criteria},
             )
             result.update(sha=sha, attempt=job.get("attempt"), stage_attempt=stage["id"],
-                          evidence_file=stage["evidence_file"], ub_mode=stage["ub_mode"])
+                          evidence_file=stage["evidence_file"], ub_mode=stage["ub_mode"],
+                          provider_configuration=provider_configuration(settings, execution_job["repo"], role))
         return filtered(result)
 
     def admission(self):
@@ -762,7 +775,8 @@ class Worker:
                             reason="Checks locales correctos. Relanza el CI del PR y usa resume")
                 return
             review = j.get("review", {})
-            if review.get("sha") != candidate or review["result"]["verdict"] != "pass":
+            if (review.get("sha") != candidate or review["result"]["verdict"] != "pass"
+                    or not self.compatible_review(review)):
                 diff = self.git("diff", "--no-ext-diff", j["base"], candidate)
                 review = self.role(
                     "review",
@@ -818,6 +832,22 @@ class Worker:
             else:
                 self.publication(self.publish)
             return
+
+    def compatible_review(self, review):
+        repo = self.job["repo"]
+        saved = review.get("provider_configuration")
+        if saved:
+            return saved == provider_configuration(self.cfg, repo, "review")
+        attempt = review.get("stage_attempt")
+        recorded = next((record for record in stage_attempts(self.db, self.job, role="review")
+                         if record["id"] == attempt), None)
+        provenance = (recorded or self.job).get("provenance") or {}
+        prior = provenance.get("configuration") or {}
+        provider = repo["routing"]["review"]
+        if provider not in prior.get("providers", {}):
+            return True
+        return (prior["providers"][provider] ==
+                filtered(self.cfg.get("providers", {}).get(provider)))
 
     def retry_resolution(self, candidate, reason):
         j = self.job

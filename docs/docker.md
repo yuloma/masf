@@ -45,6 +45,8 @@ Ese ejemplo divide el CIDR IPv4 canónico en hasta 256 bloques /24 antes de excl
 
 Ejecuta la comprobación antes de crear el controlador o de habilitar por primera vez el pool, con Python 3.11 y las dependencias del paquete disponibles en el host. En una instalación nativa puedes omitir `MASF_CONTROL_SUBNET` y el override. Para un proyecto con otro nombre, pasa el mismo valor a `-p` y al argumento `--project`.
 
+La sección **Instalación** del dashboard también permite crear, cambiar o retirar este pool. Antes de guardar un rango nuevo, ejecuta el preflight en el host con una copia privada del TOML que contenga el rango propuesto. La validación web es estructural y el observador sigue sin socket Docker. Cambiar el pool no modifica las reservas ni los manifiestos congelados de workers ya iniciados; las verificaciones de nuevos despachos usan el pool vigente y el asignador contrasta el inventario del Engine y todas las reservas, incluidas las de rangos anteriores. Retirar el pool tampoco retira sus redes: la limpieza de cada intento conserva su contrato original.
+
 ```bash
 export MASF_CONTROL_SUBNET=10.249.0.0/24  # Sustituye por la subred aprobada
 python3 -m masf.cli --config "$MASF_CONFIG_DIR/pilot.toml" network-preflight
@@ -221,3 +223,15 @@ adaptador Python, y la skill no cambia los montajes, el directorio de trabajo,
 la red o los requisitos de construcción del perfil. Se mantienen los checks
 sobre base y candidato, el aislamiento, las reservas y la limpieza recuperable.
 [Comportamiento y aceptación](implementacion.md#instrucciones-ub-mode-y-comprobaciones-de-cada-aplicación).
+
+## Montar el registro para administración web
+
+El controlador lee el directorio privado de la instalación en `/etc/masf`. El observador base usa el directorio indicado en `MASF_OBSERVER_CONFIG_DIR` y selecciona el archivo con `MASF_OBSERVER_CONFIG_NAME` (por defecto, `pilot.toml`). Sustituye la antigua variable de montaje de archivo `MASF_OBSERVER_CONFIG` por esas dos variables. Usar montajes de directorio permite que ambos procesos vean la sustitución atómica del TOML.
+
+Para conceder escritura, usa `observer.yaml`, `observer-actions.yaml` y finalmente `observer-configuration.yaml`. Añade `observer-authentication.yaml` si la instalación requiere token. Valida la composición con `docker compose config --quiet` usando todos los archivos seleccionados antes de recrear el observador. Arranca el observador autorizado con el UID propietario del registro y conserva el directorio dedicado al TOML y sus perfiles aprobados. Los demás observadores y el controlador conservan montajes de solo lectura del registro. Provisiona el token de lectura de GitHub y las credenciales del operador por los mecanismos privados descritos para cada modo.
+
+El observador conserva la raíz de solo lectura, la escucha en loopback y las restricciones de privilegios. El socket permanece en el controlador. Agentes y checks siguen recibiendo los montajes de trabajo y de evidencia que les corresponden. Los montajes de registro, estado, autenticación de la administración y socket quedan fuera de esos contenedores. Para el equivalente nativo, ejecuta el observador con el UID autorizado para sustituir el TOML y conserva el resto del aislamiento.
+
+Con ese permiso de escritura, el formulario también guarda `runner.image` y `observer.actions`. La imagen global se aplica a nuevas admisiones que la hereden. Las acciones y la autenticación permanecen pendientes de reinicio del observador. Tras preparar una credencial privada con permiso `configure`, usa `observer-authentication.yaml` para arrancar en modo autenticado. Al cambiar al modo local o deshabilitado, retira ese override y recrea el observador; conservar `--actions-token-file` sería incompatible con el modo guardado. Guardar no recrea contenedores ni cambia la autenticación del proceso actual.
+
+[Manifiestos y arranque del observador](observacion.md#despliegue-en-docker).

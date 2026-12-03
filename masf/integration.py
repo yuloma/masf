@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from . import ci, github_ci
 from .config import MERGE_PROOFS, load
-from .evidence import digest, revisions, timestamp
+from .evidence import digest, provider_configuration, revisions, timestamp
 from .queue import api, eligible, http_status, require_lease, retry_delay, save
 from .system import TaskStopped, filtered
 
@@ -69,7 +69,7 @@ def registry_for(cfg, job):
     return next((repo for repo in cfg["repositories"] if repo["slug"] == job["slug"] and repo["enabled"]), {})
 
 
-def binding_for(job, pr, repo):
+def binding_for(job, pr, repo, cfg):
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in (base, head)):
         raise ValueError("Referencias inválidas del PR")
@@ -79,7 +79,8 @@ def binding_for(job, pr, repo):
         "policy": digest({key: repo.get(key) for key in (
             "merge_policy", "base_branch", "label", "protected_paths", "checks", "setup", "compose", "runner_image",
             "merge_profile_digests",
-        )} | {"engine_policy": revisions()["policy"]}),
+        )} | {"engine_policy": revisions()["policy"],
+              "review_provider": provider_configuration(cfg, repo, STATE)}),
     }
 
 
@@ -93,7 +94,7 @@ def ci_evidence(snapshot):
     return {f"ci:{index}": item for index, item in enumerate(snapshot["checks"], 1)}
 
 
-def schedule(db, job, pr, repo, previous_ci):
+def schedule(db, job, pr, repo, previous_ci, cfg):
     if job.get("merge_evaluation") and job.get("ci") != previous_ci:
         save(db, job, job["state"], integration_approval=None, merge_evaluation=None)
     if (job["state"] != "pr_open" or not policy_for(repo)["enabled"]
@@ -112,7 +113,7 @@ def schedule(db, job, pr, repo, previous_ci):
             save(db, job, "pr_open", merge_ci_waits=waits)
             return
         reason = "Ejecuta los checks de CI declarados para el head y repite la revisión"
-        request = {"binding": binding_for(job, pr, repo), "at": timestamp(),
+        request = {"binding": binding_for(job, pr, repo, cfg), "at": timestamp(),
                    "reasons": [reason], "next_action": "Usa resume --retry-merge-review tras obtener CI"}
         save(db, job, "needs_input", retry="pr_open", reason=reason, merge_ci_waits=waits,
              merge_intervention=request)
@@ -238,7 +239,7 @@ class Review:
             return None
         if not ci.scope(worker.db, job, lambda endpoint: issue):
             return None
-        binding = binding_for(job, pr, repo)
+        binding = binding_for(job, pr, repo, settings)
         remote_base, remote_head = references(job, self.lookup)
         if remote_head != binding["head"]:
             ci.head_conflict(worker.db, job, binding["head"], remote_head)
@@ -289,7 +290,7 @@ class Review:
         remote = ci_evidence(snapshot)
         rules = self.branch_checks()
         evidence_digest = digest([snapshot, rules])
-        review_config = digest([repo["routing"][STATE], settings["providers"][repo["routing"][STATE]]])
+        review_config = provider_configuration(settings, repo, STATE)
         if (previous.get("binding") != binding or previous.get("ci_digest") != evidence_digest
                 or previous.get("review_config") != review_config):
             self.evaluate(binding, repo, settings, policy, remote, rules, evidence_digest, review_config)
@@ -301,7 +302,7 @@ class Review:
             self.human(["GitHub permite condicionar el head. Hace falta una garantía atómica de la base evaluada."],
                        binding=binding)
             return
-        self.integrate(pr, binding, policy, evidence_digest, review_config)
+        self.integrate(pr, binding, policy, evidence_digest)
 
     def branch_checks(self):
         errors = {}
@@ -400,7 +401,7 @@ class Review:
             self.worker.update(STATE, merge_evaluation=evaluation, merge_intervention=None,
                                merge_waits=0, ci_retry_at=0, reason="Revisión independiente favorable")
 
-    def integrate(self, pr, binding, policy, evidence_digest, review_config):
+    def integrate(self, pr, binding, policy, evidence_digest):
         job, worker = self.job, self.worker
         meta = self.lookup(f"repos/{job['slug']}")
         method = policy["method"]
@@ -422,10 +423,8 @@ class Review:
         current = self.current()
         if current is None:
             return
-        latest, current_binding, repo, settings = current
-        provider = repo.get("routing", {}).get(STATE)
-        if (current_binding != binding
-                or digest([provider, settings["providers"].get(provider)]) != review_config):
+        latest, current_binding, _, _ = current
+        if current_binding != binding:
             self.invalidate(current_binding)
             return
         if latest.get("draft") != pr.get("draft") or latest.get("mergeable_state") != pr.get("mergeable_state"):

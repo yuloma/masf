@@ -23,7 +23,9 @@ def xdg(key, default):
 
 def required(ok, field, detail):
     if not ok:
-        raise ConfigError(f"Configuración inválida: {field}: {detail}")
+        error = ConfigError(f"Configuración inválida: {field}: {detail}")
+        error.field = field
+        raise error
 
 
 def table(value, field):
@@ -122,6 +124,26 @@ def validate_compose(profile, directory, field):
     )
 
 
+def observer_settings(cfg):
+    observer = table(cfg.get("observer", {}), "observer")
+    required(set(observer) <= {"actions", "configuration"}, "observer", "opción desconocida")
+    for section, allowed in (("actions", {"enabled", "require_authentication"}),
+                             ("configuration", {"enabled", "compose_profiles"})):
+        field = f"observer.{section}"
+        values = table(observer.get(section, {}), field)
+        required(set(values) <= allowed, field, "opción desconocida")
+        for key in allowed - {"compose_profiles"}:
+            required(key not in values or type(values[key]) is bool, field + "." + key,
+                     "se requiere un booleano")
+    administration = observer.get("configuration", {})
+    array(administration.get("compose_profiles", []), "observer.configuration.compose_profiles")
+    return observer
+
+
+def image_name(value, field):
+    string(value, field)
+    required(not value.startswith("-"), field, "se requiere un nombre de imagen")
+
 def ipv4_cidr(value, field):
     string(value, field)
     try:
@@ -129,7 +151,7 @@ def ipv4_cidr(value, field):
             return ipaddress.IPv4Network(value)
     except ValueError:
         pass
-    raise ConfigError(f"Configuración inválida: {field}: se requiere un CIDR IPv4 canónico")
+    required(False, field, "se requiere un CIDR IPv4 canónico")
 
 
 def network_pool(value):
@@ -143,10 +165,10 @@ def network_pool(value):
     return value
 
 
-def load(path):
+def read_document(path):
     try:
-        with path.open("rb") as source:
-            cfg = tomllib.load(source)
+        raw = path.read_bytes()
+        return tomllib.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest(), raw
     except (tomllib.TOMLDecodeError, UnicodeError) as exc:
         raise ConfigError(
             f"Configuración inválida: TOML: no se pudo interpretar el archivo ({exc})"
@@ -154,6 +176,17 @@ def load(path):
     except OSError as exc:
         raise ConfigError("Configuración inválida: TOML: no se pudo leer el archivo") from exc
 
+
+def load_revision(path):
+    cfg, revision, _ = read_document(path)
+    return validate(cfg, path.parent), revision
+
+
+def load(path):
+    return load_revision(path)[0]
+
+
+def validate(cfg, directory):
     version = cfg.get("version")
     required(type(version) is int and version == 1, "version", "se requiere el entero 1")
     service = table(cfg.get("service"), "service")
@@ -189,8 +222,14 @@ def load(path):
         if "network_pool" in docker:
             network_pool(docker["network_pool"])
 
+    observer = observer_settings(cfg)
+    for index, profile in enumerate(observer.get("configuration", {}).get("compose_profiles", [])):
+        field = f"observer.configuration.compose_profiles[{index}]"
+        required(isinstance(profile, dict) and set(profile) == {"files", "service"},
+                 field, "se requieren los archivos y el servicio")
+        validate_compose(profile, directory, field)
     runner = table(cfg.get("runner"), "runner")
-    string(runner.get("image"), "runner.image")
+    image_name(runner.get("image"), "runner.image")
     providers = table(cfg.get("providers"), "providers")
     for name, provider in providers.items():
         field = f"providers.{name}"
@@ -212,7 +251,8 @@ def load(path):
         repo = table(repo, entry)
         slug = repo.get("slug")
         required(
-            isinstance(slug, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", slug),
+            isinstance(slug, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", slug)
+            and not {".", ".."}.intersection(slug.split("/")),
             entry + ".slug",
             "se requiere un identificador con formato propietario/repositorio",
         )
@@ -221,7 +261,7 @@ def load(path):
         )
         seen.add(slug.lower())
         field = f"repositories[{slug}]"
-        validate_repo(repo, field, global_routes, providers, runner["image"], path.parent)
+        validate_repo(repo, field, global_routes, providers, runner["image"], directory)
     return cfg
 
 
@@ -234,7 +274,7 @@ def validate_repo(repo, field, global_routes, providers, runner_image, directory
         required(
             isinstance(repo["base_branch"], str), field + ".base_branch", "se requiere texto"
         )
-    string(repo.setdefault("runner_image", runner_image), field + ".runner_image")
+    image_name(repo.setdefault("runner_image", runner_image), field + ".runner_image")
 
     local_routes = routing(repo.get("routing", {}), field + ".routing")
     repo["routing"] = global_routes | local_routes

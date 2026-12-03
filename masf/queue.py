@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
@@ -134,6 +135,14 @@ def connect(root):
     db.execute("""CREATE TABLE IF NOT EXISTS leases (
         repo_id INTEGER, number INTEGER, token TEXT, expires INTEGER,
         PRIMARY KEY(repo_id,number))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS lease_purposes (
+        repo_id INTEGER, number INTEGER, token TEXT NOT NULL, purpose TEXT NOT NULL,
+        PRIMARY KEY(repo_id,number))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS controller_configuration (
+        id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, parallel_jobs INTEGER NOT NULL,
+        poll_seconds INTEGER NOT NULL, observed_at TEXT NOT NULL, next_poll REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS configuration_applications (
+        revision TEXT PRIMARY KEY, parallel_jobs INTEGER NOT NULL, observed_at TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, repo_id INTEGER,
         number INTEGER, attempt TEXT, state TEXT, detail TEXT)""")
@@ -360,7 +369,7 @@ def save_link(db, job, approval):
     print(f"{job['slug']}#{job['number']} pr_open", flush=True)
 
 
-def scan(cfg, db=None, *, repository_ids=None):
+def scan(cfg, db=None, *, repository_ids=None, admission=None):
     errors = 0
     for repo in cfg["repositories"]:
         if not repo["enabled"]:
@@ -377,6 +386,7 @@ def scan(cfg, db=None, *, repository_ids=None):
                 issues = api(
                     f"repos/{slug}/issues?state=open&labels={quote(repo['label'], safe='')}&per_page=100&page={page}"
                 )
+                admission_changed = False
                 for issue in issues:
                     if not eligible(issue, repo):
                         continue
@@ -398,17 +408,22 @@ def scan(cfg, db=None, *, repository_ids=None):
                         fingerprint=fingerprint(issue),
                         rounds=0,
                     )
-                    job["provenance"] = provenance(cfg, job)
-                    with db:
-                        result = db.execute(
-                            "INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?)",
-                            (meta["id"], number, slug, "queued", json.dumps(filtered(job))),
-                        )
+                    with (admission(repo) if admission else nullcontext(cfg)) as current:
+                        if current is None:
+                            admission_changed = True
+                            break
+                        job["provenance"] = provenance(current, job)
+                        job["command_digests"] = {key: digest(repo[key]) for key in ("setup", "checks") if key in repo}
+                        with db:
+                            result = db.execute(
+                                "INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?)",
+                                (meta["id"], number, slug, "queued", json.dumps(filtered(job))),
+                            )
                     if result.rowcount:
                         print(f"{slug}#{number} queued", flush=True)
                     else:
                         print(f"{slug}#{number} ya registrado", flush=True)
-                if len(issues) < 100:
+                if admission_changed or len(issues) < 100:
                     break
                 page += 1
         except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
@@ -419,15 +434,42 @@ def scan(cfg, db=None, *, repository_ids=None):
     return errors
 
 
+def acknowledge_configuration(db, revision, service):
+    interval = service["poll_seconds"]
+    at = timestamp()
+    limit = service["max_parallel_jobs"]
+    with db:
+        db.execute("""INSERT OR REPLACE INTO controller_configuration VALUES (1,?,?,?,?,?)""",
+                   (revision, limit, interval, at, time.time() + max(interval, retry_delay())))
+        db.execute("INSERT OR IGNORE INTO configuration_applications VALUES (?,?,?)",
+                   (revision, limit, at))
+
+
+def execution_occupancy(db):
+    purposes = db.execute("SELECT 1 FROM sqlite_schema WHERE name='lease_purposes'").fetchone()
+    if not purposes:
+        return 0, db.execute("SELECT count(*) FROM leases WHERE expires>unixepoch()").fetchone()[0]
+    return tuple(db.execute("""SELECT count(*) FILTER (WHERE purpose='execution'),
+        count(*) FILTER (WHERE purpose IS NULL)
+        FROM leases LEFT JOIN lease_purposes USING(repo_id,number,token)
+        WHERE expires>unixepoch()""").fetchone())
+
+
 def claim(db, job, token, ttl, limit=None):
+    identity = job["repo_id"], job["number"]
     with db:
         result = db.execute(
-            """INSERT INTO leases SELECT ?,?,?,unixepoch()+?
-            WHERE ? IS NULL OR (SELECT count(*) FROM leases WHERE expires>unixepoch()) < ?
+            """INSERT INTO leases SELECT ?,?,?,unixepoch()+? WHERE ? IS NULL OR
+            (SELECT count(*) FROM leases LEFT JOIN lease_purposes USING(repo_id,number,token)
+             WHERE expires>unixepoch() AND coalesce(purpose,'execution')='execution')
+            < min(?,coalesce((SELECT parallel_jobs FROM controller_configuration WHERE id=1),?))
             ON CONFLICT(repo_id, number) DO UPDATE SET token=excluded.token, expires=excluded.expires
             WHERE leases.expires<=unixepoch()""",
-            (job["repo_id"], job["number"], token, ttl, limit, limit),
+            (*identity, token, ttl, limit, limit, limit),
         )
+        if result.rowcount:
+            db.execute("INSERT OR REPLACE INTO lease_purposes VALUES (?,?,?,?)",
+                       (*identity, token, "operation" if limit is None else "execution"))
         return bool(result.rowcount)
 
 

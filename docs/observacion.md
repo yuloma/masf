@@ -23,7 +23,8 @@ El observador necesita lectura del TOML, de la base SQLite y de la evidencia, co
 Usa el [Compose independiente](../examples/docker/observer.yaml) en Docker Engine sobre Linux. La red de host permite que el contenedor sirva en el loopback del host. Utiliza la imagen del controlador ya disponible en el Engine local.
 
 ```bash
-export MASF_OBSERVER_CONFIG=/ruta/privada/config.toml
+export MASF_OBSERVER_CONFIG_DIR=/ruta/privada
+export MASF_OBSERVER_CONFIG_NAME=config.toml
 export MASF_STATE_DIR=/ruta/de/estado/masf
 export MASF_UID="$(id -u)" MASF_GID="$(id -g)"
 export MASF_OBSERVER_PORT=8780
@@ -32,7 +33,7 @@ docker compose --env-file /dev/null -p masf-observation -f examples/docker/obser
 curl -fsS 'http://127.0.0.1:8780/v1/jobs'
 ```
 
-Selecciona el UID y GID con lectura de los datos. Si la instalación mantiene la evidencia privada al UID del controlador, usa ese UID con los montajes de solo lectura. El observador monta el archivo TOML y el directorio de estado, incluidos los archivos auxiliares de SQLite, en solo lectura. El sistema de archivos del contenedor también se monta en solo lectura. El manifiesto prescinde de los directorios de trabajo, el socket Docker, los secretos de proveedores y el token de GitHub. Conserva el estado activo de la instalación como origen de las consultas.
+Selecciona el UID y GID con lectura de los datos. Si la instalación mantiene la evidencia privada al UID del controlador, usa ese UID con los montajes de solo lectura. El observador monta el directorio del TOML y el directorio de estado, incluidos los archivos auxiliares de SQLite, en solo lectura. El sistema de archivos del contenedor también se monta en solo lectura. El manifiesto prescinde de los directorios de trabajo, el socket Docker, los secretos de proveedores y el token de GitHub. Conserva el estado activo de la instalación como origen de las consultas.
 
 ### Intervenciones en Docker
 
@@ -43,7 +44,6 @@ Con `enabled = true` y `require_authentication = false`, arranca así.
 ```bash
 export MASF_OBSERVER_CONFIG_DIR=/ruta/privada/configuracion
 export MASF_OBSERVER_CONFIG_NAME=pilot.toml
-export MASF_OBSERVER_CONFIG="$MASF_OBSERVER_CONFIG_DIR/$MASF_OBSERVER_CONFIG_NAME"
 export MASF_STATE_DIR=/ruta/de/estado/masf MASF_JOBS_DIR=/ruta/privada/jobs
 export MASF_UID="$(id -u)" MASF_GID="$(id -g)"
 # Proporciona GH_TOKEN en el entorno privado de este proceso.
@@ -53,7 +53,7 @@ observer=(docker compose --env-file /dev/null -p masf-observation
 "${observer[@]}" up -d --force-recreate observer
 ```
 
-El override de acciones lee la configuración y sus perfiles relativos desde `/etc/masf-installation`, monta los trabajos para lectura y da escritura al estado compartido para registrar decisiones en SQLite. Reserva el directorio de configuración para el TOML y sus perfiles aprobados. Conserva las credenciales de proveedores y el archivo privado de operador fuera de ese directorio. El observador conserva la raíz de solo lectura y la escucha en loopback. El socket Docker y las credenciales de proveedores se gestionan fuera del observador. Abre `http://127.0.0.1:8765/dashboard/` en el host, o usa el puerto configurado.
+El Compose base lee la configuración y sus perfiles relativos desde `/etc/masf-installation`. El override de acciones monta los trabajos para lectura y da escritura al estado compartido para registrar decisiones en SQLite. Reserva el directorio de configuración para el TOML y sus perfiles aprobados. Conserva las credenciales de proveedores y el archivo privado de operador fuera de ese directorio. El observador conserva la raíz de solo lectura y la escucha en loopback. El socket Docker y las credenciales de proveedores se gestionan fuera del observador. Abre `http://127.0.0.1:8765/dashboard/` en el host, o usa el puerto configurado.
 
 Para exigir autenticación, cambia `require_authentication` a `true`, prepara el [archivo de operador](dashboard.md#exigir-autenticación) con permisos `0600` y añade el override que lo monta en solo lectura y lo pasa a `--actions-token-file`.
 
@@ -64,7 +64,7 @@ observer+=(-f examples/docker/observer-authentication.yaml)
 "${observer[@]}" up -d --force-recreate observer
 ```
 
-Para volver a solo observación, recrea el servicio con el Compose base y sin los overrides de intervención. Mantén activo el controlador habitual en todos los modos.
+Para volver a solo observación, recrea el servicio con el Compose base. Mantén activo el controlador habitual en todos los modos.
 
 En un Engine Linux aprobado, la siguiente aceptación usa una imagen local ya preparada, un estado temporal y credenciales de prueba. Comprueba el Compose efectivo, los montajes y los privilegios de cada modo, la respuesta HTTP por loopback y que el puerto no escucha en otra dirección. La prueba de perfil PostgreSQL se ejecuta por separado. [Aislamiento de perfiles](docker.md#probar-el-perfil-sin-instalar-masf).
 
@@ -223,3 +223,29 @@ const readReceipt = () => fetch(endpoint + "/" + receipt.data.id, { headers })
   .then(response => response.json());
 await sendDecision();
 ```
+
+## Administración del registro
+
+La instalación habilita la edición explícitamente con `[observer.configuration]` y `enabled = true`. El observador debe arrancar en modo local o autenticado y tener acceso de escritura al directorio del registro. En modo autenticado, añade `"configure"` a `permissions` en el archivo privado de operador para conceder administración. Una credencial con `["configure"]` administra el registro. Añadir `"intervene"` concede además las intervenciones de trabajos. El modo local registra el operador como `Operador local` y el origen como `api_local_unauthenticated`. Reinicia el observador después de cambiar permisos, autenticación o habilitación. Usa `--read-only` para imponer consulta.
+
+| Recurso | Operación |
+| --- | --- |
+| `GET /v1/configuration` | Consulta filtrada de repositorios, proveedores, capacidad y estado de instalación. |
+| `GET /v1/configuration/edit` | Campos editables y perfiles aprobados, con permiso de administración. Los campos con valores privados detectados se editan en el registro del operador. |
+| `POST /v1/configuration/diagnose` | Consulta explícita de acceso y rama en GitHub. Recibe `slug` y `base_branch`, que admite `null`. |
+| `POST /v1/configuration/validate` | Valida el documento candidato y devuelve los campos afectados. |
+| `POST /v1/configuration/save` | Revalida, aplica la revisión esperada y devuelve un recibo de escritura. |
+
+Validar y guardar reciben `{"revision":"<huella>","changes":{"service":{"max_parallel_jobs":3}}}`. Un parche puede incluir `service`, `providers`, `routing`, `repositories`, `runner`, `docker` y `observer`. Los repositorios se identifican por slug en un objeto. Enviar `null` para un slug solicita retirar esa entrada. En un campo opcional, `null` elimina el valor local. Las asignaciones omitidas conservan su valor. Para un alta incluye habilitación, etiqueta, preparación y checks. El operador selecciona archivos relativos y servicio de un perfil ya registrado o incluido en `observer.configuration.compose_profiles`.
+
+La edición de instalación admite `runner.image`, `docker.network_pool.cidr`, `docker.network_pool.prefix_length` y `observer.actions.enabled`/`require_authentication`. `{"docker":{"network_pool":null}}` retira el pool sin retirar reservas ni redes. `observer.configuration` y la provisión de perfiles y credenciales se mantienen bajo administración privada. Ejemplo de parche de instalación:
+
+```json
+{"revision":"<huella>","changes":{"runner":{"image":"masf-runner:next"},"docker":{"network_pool":{"cidr":"10.250.0.0/16","prefix_length":24}},"observer":{"actions":{"enabled":true,"require_authentication":true}}}}
+```
+
+La consulta y la validación devuelven `observer_actions` con el modo guardado (`configured_mode`), disponibilidad de una credencial en el observador actual (`credential_available`, sin su contenido ni su ruta) y pasos para reiniciar (`restart_steps`). `access.actions_mode` describe el proceso actual. La validación y el recibo incluyen `pending_restart`. Guardar una configuración autenticada es posible antes de provisionar la credencial: queda pendiente de reinicio. Antes de reiniciar, provisiona una credencial con permiso `configure` y añade `--actions-token-file`; para los modos local y deshabilitado, retira esa opción. El arranque sigue rechazando combinaciones incompatibles de opciones y configuración. La autenticación y los permisos del proceso actual se mantienen hasta reiniciarlo.
+
+Todas las operaciones administrativas verifican Host local, Origin y navegación. Las solicitudes POST requieren `Content-Type: application/json`. Para guardar, envía una clave `Idempotency-Key` de 16 a 128 caracteres ASCII alfanuméricos, guion o guion bajo, y repite la misma clave y payload si se perdió la respuesta. Un guardado sin capacidad o permiso recibe `403`. Una revisión obsoleta, retirada con dependencias o reutilización de clave para una petición distinta recibe `409`. Una validación fallida devuelve `422` con `error.field`. En el modo autenticado, el encabezado es `Authorization: Bearer <token>`.
+
+El recibo documenta autor, origen, fecha, huellas anterior y nueva y campos afectados. La revisión reconocida y el límite de ejecución los registra el controlador en SQLite al aceptar una configuración para un sondeo. Un recibo de escritura puede preceder a esa aplicación. Los datos de observación se sirven con `Cache-Control: no-store`. [Operación y recuperación del registro](operacion.md#cambios-en-el-registro-privado).

@@ -1,10 +1,12 @@
+import { configurationView } from "./configuration.js";
+
 const base = "/dashboard/";
 const params = new URLSearchParams(location.search);
 const slug = params.get("repo") || "";
 const state = params.get("state") || "";
 const search = (params.get("q") || "").trim();
 const layout = params.get("layout") === "list" ? "list" : "";
-const selected = ["intervention", "pulls"].includes(params.get("view")) ? params.get("view") : "";
+const selected = ["intervention", "pulls", "configuration"].includes(params.get("view")) ? params.get("view") : "";
 const jobID = identity(params.get("job"));
 const pullID = identity(params.get("pull"));
 const detail = Boolean(jobID || pullID);
@@ -271,6 +273,9 @@ async function readPull(id, signal, required) {
 }
 
 async function read(signal) {
+  if (selected === "configuration" && !detail) {
+    return { configuration: (await request("/v1/configuration", signal)).data };
+  }
   if (jobID) {
     const path = "/v1/jobs/" + jobID;
     const { data: job } = await request(path, signal);
@@ -315,7 +320,7 @@ async function read(signal) {
 }
 
 function nav() {
-  const links = [["", "Trabajos"], ["intervention", "Intervenciones"], ["pulls", "PR y CI"]];
+  const links = [["", "Trabajos"], ["intervention", "Intervenciones"], ["pulls", "PR y CI"], ["configuration", "Configuración"]];
   document.querySelector("#navigation").append(...links.map(([view, title]) => {
     const link = anchor(title, route({ view, state: view ? "" : state }));
     if (view === selected) link.setAttribute("aria-current", "page");
@@ -1546,6 +1551,11 @@ function paint() {
 }
 
 function replaceView(data) {
+  if (data.configuration) {
+    configurationPage.update(data.configuration);
+    if (!main.contains(configurationPage.element)) main.replaceChildren(configurationPage.element);
+    return;
+  }
   const pulls = data.pulls || [data.pull || data.ci?.pull].filter(Boolean);
   const snapshot = JSON.stringify([data, actionContext, actionNotice, actionError, sending, readStale,
     Boolean(submission), Boolean(credential), draft.kind, draft.options.role, receipt, [...columnLimits], pulls.map(ciObservation)]);
@@ -1649,6 +1659,7 @@ function refreshAfterPending() {
   else refresh();
 }
 
+const configurationPage = configurationView({ node, fields, section, disclosure, when });
 nav();
 refreshButton.addEventListener("click", () => refresh(true));
 refresh();

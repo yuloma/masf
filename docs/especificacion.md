@@ -282,3 +282,15 @@ siguen rechazándose. Si los checks guardados incluyen controles centrales de un
 versión anterior, el controlador repite solo los checks de la aplicación sobre
 el mismo candidato e invalida la revisión anterior. Un fallo propio del proyecto
 sigue exigiendo reparación o intervención según su clasificación.
+
+## Administración de configuración v1
+
+La instalación usa un registro TOML privado con un único controlador y estado SQLite compartido. El observador autorizado valida y sustituye el TOML con revisión esperada, copia privada anterior y recibo idempotente. El controlador registra el reconocimiento de la revisión por separado. La edición y la validación son operaciones locales sobre el registro. La consulta de acceso y rama de un repositorio es una operación explícita de diagnóstico.
+
+La edición incluye `runner.image`, `docker.network_pool` y las opciones `enabled` y `require_authentication` de `observer.actions`. La imagen global afecta a nuevas admisiones que la hereden y conserva las excepciones locales. El pool afecta a verificaciones de nuevos despachos; los workers iniciados conservan su configuración, reservas y limpieza. La vista distingue el modo activo del observador del modo guardado y comunica los pasos de reinicio. El permiso de administración del proceso actual se conserva hasta reiniciarlo. Las credenciales y los perfiles se provisionan fuera de la web, y la validación de instalación no concede al observador acceso al Engine ni ejecuta comandos.
+
+La capacidad es un límite de ejecución global. La reserva por identidad de repositorio e issue garantiza exclusión para esa identidad. Las reservas de ejecución vigentes ocupan plaza. Las reservas de sondeo e intervención protegen la identidad durante esas operaciones. Al reducir el límite, los workers empezados continúan y las nuevas reservas de ejecución esperan. Las plazas disponibles y la configuración vigente se reconsideran en el siguiente despacho.
+
+Un destino habilitado participa en descubrimiento, despacho y observación ordinaria de PR. Deshabilitarlo suspende esas actividades y conserva los trabajos, las evidencias y la reconciliación de integraciones iniciadas. Retirarlo requiere resolver los trabajos y PR vinculados pendientes, operaciones y recursos propios. La evidencia de un intento conserva su configuración y un cambio relevante obliga a revisar la compatibilidad antes de reutilizar evidencia. El merge manual sigue siendo el comportamiento predeterminado.
+
+La capacidad de administración debe estar habilitada en la instalación, se restringe a loopback y usa el permiso `configure` en modo autenticado. La consulta de solo lectura publica una proyección filtrada. El navegador mantiene el borrador en memoria y el servidor conserva la decisión sobre validación y escritura. [Contrato HTTP](observacion.md#administración-del-registro).

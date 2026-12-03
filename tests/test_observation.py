@@ -336,6 +336,7 @@ class Observation(unittest.TestCase):
 
         with (
             patch("masf.cli.load", return_value=self.cfg),
+            patch("masf.cli.load_revision", return_value=(self.cfg, "test-revision")),
             patch("masf.cli.xdg", return_value=self.root),
             patch("masf.cli.process_task", side_effect=process) as worker,
             patch("masf.cli.poll_ci_jobs", return_value=0),

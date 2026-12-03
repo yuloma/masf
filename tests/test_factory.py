@@ -491,6 +491,7 @@ class Delivery(TemporaryTest):
         self.assertEqual(self.job["review"]["sha"], self.prs[0]["head"]["sha"])
 
     def test_distinct_providers_exchange_persisted_plan_and_checked_diff(self):
+        self.cfg["providers"]["claude"]["enabled"] = True
         remote = self.root / "remote.git"
         command(["git", "clone", "--bare", str(self.source), str(remote)])
         self.worker.url = str(remote)
@@ -1024,6 +1025,7 @@ class Delivery(TemporaryTest):
         self.assertEqual(self.roles.count("build"), 1)
 
     def test_build_access_failure_keeps_job_and_workspace_for_operator_resume(self):
+        self.cfg["providers"]["claude"]["enabled"] = True
         from masf.cli import resume
 
         self.repo["routing"]["build"] = "claude"
@@ -2155,6 +2157,11 @@ class Delivery(TemporaryTest):
         self.repo["merge_policy"]["automatic_deploy"] = True
         self.assertEqual(self.ci_tick(), 0)
         self.assertNotEqual(self.ci_job()["merge_evaluation"]["binding"]["policy"], old_policy)
+        self.assertEqual(self.merge_operations, [])
+        previous = self.ci_job()["merge_evaluation"]["binding"]["policy"]
+        self.cfg["providers"][self.repo["routing"]["merge_review"]]["model"] = "new-model"
+        self.assertEqual(self.ci_tick(), 0)
+        self.assertNotEqual(self.ci_job()["merge_evaluation"]["binding"]["policy"], previous)
         self.assertEqual(self.merge_operations, [])
         self.issue["body"] += " New scope."
         self.assertEqual(self.ci_tick(), 0)

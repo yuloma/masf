@@ -624,7 +624,10 @@ class ObserverEngine(unittest.TestCase):
             configuration = json.loads(body)["data"]
             self.assertEqual(configuration["access"]["writable"], mode == "configure")
             if mode == "configure":
-                draft = {"revision": configuration["revision"], "changes": {"service": {"max_parallel_jobs": 3}}}
+                pool = {"cidr": "10.250.0.0/16", "prefix_length": 24}
+                draft = {"revision": configuration["revision"], "changes": {
+                    "service": {"max_parallel_jobs": 3}, "runner": {"image": "runner:web-configured"},
+                    "docker": {"network_pool": pool}, "observer": {"actions": {"require_authentication": True}}}}
                 with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
                     connection.request("POST", "/v1/configuration/save", json.dumps(draft), headers={
                         "Content-Type": "application/json", "Idempotency-Key": "compose-edit-fixture",
@@ -632,7 +635,16 @@ class ObserverEngine(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200, response.read())
                 from masf.config import load
-                self.assertEqual(load(config)["service"]["max_parallel_jobs"], 3)
+                saved = load(config)
+                self.assertEqual(saved["service"]["max_parallel_jobs"], 3)
+                self.assertEqual(saved["runner"]["image"], "runner:web-configured")
+                self.assertEqual(saved["docker"]["network_pool"], pool)
+                code, _, body = request(port, "/v1/configuration/edit")
+                self.assertEqual(code, 200, body)
+                pending = json.loads(body)["data"]
+                self.assertTrue(pending["pending_restart"])
+                self.assertEqual(pending["access"]["actions_mode"], "local")
+                self.assertEqual(pending["observer_actions"]["configured_mode"], "authenticated")
                 self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             with closing(socket.socket()) as probe:
                 probe.settimeout(1)

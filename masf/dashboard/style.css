@@ -306,6 +306,18 @@ summary { color: var(--accent); font-weight: 690; padding: .3rem 0; }
   resize: vertical;
 }
 
+.configuration-editor input:not([type="checkbox"]), .configuration-editor select {
+  width: 100%;
+  min-width: 0;
+}
+
+.configuration-editor .error:empty { display: none; }
+.configuration-editor .configuration-checkbox {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+}
+.configuration-checkbox .meta, .configuration-checkbox .error { grid-column: 1 / -1; }
+
 .configuration-editor [aria-invalid="true"] {
   outline: 2px solid currentColor;
 }

@@ -136,7 +136,8 @@ def compose_profiles(document):
 
 
 def candidate_document(current, changes):
-    required(isinstance(changes, dict) and set(changes) <= {"service", "providers", "routing", "repositories"},
+    required(isinstance(changes, dict) and set(changes) <= {
+        "service", "providers", "routing", "repositories", "runner", "docker", "observer"},
              "changes", "secciones editables inválidas")
     document = deepcopy(current)
     for name, allowed in (("service", SERVICE), ("routing", ROLES)):
@@ -146,6 +147,22 @@ def candidate_document(current, changes):
     required(set(providers) <= set(PROVIDERS), "providers", "proveedor desconocido")
     for name, fields in providers.items():
         patch_fields(document["providers"].setdefault(name, {}), fields, PROVIDER_FIELDS, f"providers.{name}")
+
+    if "runner" in changes:
+        patch_fields(document["runner"], changes["runner"], ("image",), "runner")
+    for section, nested, allowed in (("docker", "network_pool", ("cidr", "prefix_length")),
+                                     ("observer", "actions", ("enabled", "require_authentication"))):
+        if section not in changes:
+            continue
+        fields = table(changes[section], section)
+        required(set(fields) <= {nested}, section, "campos editables inválidos")
+        if nested not in fields:
+            continue
+        target = document.setdefault(section, {})
+        if fields[nested] is None:
+            target.pop(nested, None)
+        else:
+            patch_fields(target.setdefault(nested, {}), fields[nested], allowed, f"{section}.{nested}")
 
     repos = {repo["slug"].lower(): repo for repo in document["repositories"]}
     edited = set()
@@ -178,6 +195,13 @@ def candidate_document(current, changes):
     return document
 
 
+def installation_values(document):
+    actions = document.get("observer", {}).get("actions", {})
+    return {"runner.image": document.get("runner", {}).get("image"),
+            "docker.network_pool": document.get("docker", {}).get("network_pool"),
+            **{f"observer.actions.{key}": actions.get(key) for key in ("enabled", "require_authentication")}}
+
+
 def changes_summary(current, candidate):
     summary = []
     for section in ("service", "routing", "providers"):
@@ -185,6 +209,8 @@ def changes_summary(current, candidate):
         for field in sorted(before.keys() | after.keys()):
             if before.get(field) != after.get(field):
                 summary.append(f"{section}.{field}")
+    before_installation, after_installation = installation_values(current), installation_values(candidate)
+    summary.extend(field for field in before_installation if before_installation[field] != after_installation[field])
     before = {repo["slug"]: repo for repo in current["repositories"]}
     after = {repo["slug"]: repo for repo in candidate["repositories"]}
     for slug in sorted(before.keys() | after.keys()):
@@ -199,7 +225,9 @@ def changes_summary(current, candidate):
 
 
 def preview_values(before, after):
-    changes = []
+    previous, proposed = installation_values(before), installation_values(after)
+    changes = [{"field": field, "before": previous[field], "after": proposed[field]}
+               for field in previous if previous[field] != proposed[field]]
     for section in ("service", "routing"):
         changes.extend({"field": f"{section}.{key}", "before": before[section].get(key),
                         "after": after[section].get(key)}
@@ -331,9 +359,8 @@ def editable_fields(source, names):
 
 
 class Configuration:
-    def __init__(self, path, root, status, validate_observer, redact):
+    def __init__(self, path, root, status, redact):
         self.path, self.root, self.access = path, root, status
-        self.validate_observer = validate_observer
         credentials = {value for key, value in os.environ.items() if secret_key(key) and len(value) >= 8}
         private_paths = {str(path.parent), str(root)}
         if os.environ.get("MASF_JOBS_DIR"):
@@ -376,6 +403,21 @@ class Configuration:
                 del shown[key]
         return shown, hidden
 
+    def observer_actions(self, document):
+        declared = document.get("observer", {}).get("actions", {})
+        has_token = self.access["has_token"]
+        enabled = declared.get("enabled", has_token)
+        authenticated = declared.get("require_authentication", True)
+        mode = "disabled" if not enabled else "authenticated" if authenticated else "local"
+        if mode == "authenticated":
+            steps = ["Reinicia el observador con --actions-token-file y una credencial privada con permiso configure."]
+            if not has_token:
+                steps.insert(0, "Provisiona la credencial del operador antes de reiniciar; el token se administra fuera de la web.")
+        else:
+            steps = ["Reinicia el observador sin --actions-token-file para aplicar el modo guardado."]
+        return {"enabled": enabled, "require_authentication": authenticated, "configured_mode": mode,
+                "credential_available": has_token, "restart_steps": steps}
+
     def view(self, db, *, editable=False):
         document, revision, _ = read_document(self.path)
         if editable:
@@ -405,7 +447,7 @@ class Configuration:
         pending_restart = observer_settings != self.access["observer_settings"]
         result = {
             "revision": revision, "access": {key: value for key, value in self.access_status().items()
-                                               if key != "observer_settings"},
+                                               if key not in ("observer_settings", "has_token")},
             "service": {key: service[key] if type(service.get(key)) is int else default
                         for key, default in SERVICE.items()},
             "service_inherited": [key for key in SERVICE if key not in service],
@@ -417,6 +459,7 @@ class Configuration:
             "network_pool": pool,
             "network_pool_diagnostic": self.pool_status(pool),
             "pending_restart": pending_restart,
+            "observer_actions": self.observer_actions(document),
         }
         for name in PROVIDERS:
             provider = public.mapping(public.mapping(document.get("providers")).get(name))
@@ -427,15 +470,17 @@ class Configuration:
                 info["editable"], info["hidden"] = self.edit_fields(provider, PROVIDER_FIELDS)
             result["providers"][name] = info
         if editable:
+            shown, hidden = self.edit_fields(document.get("runner", {}), ("image",))
+            result["runner"] = {"editable": shown, "hidden": hidden}
             result["compose_profiles"] = [profile for profile in compose_profiles(document)
                                           if filtered(profile) == profile and self.safe(profile) == profile]
         return self.safe(filtered(result))
 
     def pool_status(self, pool):
-        if not pool:
-            return None
         records = [record for _, record in Reservations(self.root, {}).records()]
-        snapshots = [item["capacity"] for item in records if item.get("capacity", {}).get("pool") == pool]
+        if not pool and not records:
+            return None
+        snapshots = [item["capacity"] for item in records if pool and item.get("capacity", {}).get("pool") == pool]
         return {"reserved": sum(len(item.get("subnets", {})) for item in records),
                 "available_at_last_diagnostic": min(
                     (item["available"] for item in snapshots), default=None)}
@@ -446,8 +491,9 @@ class Configuration:
 
     def validated(self, document):
         try:
+            # Startup flags and credentials belong to the running observer; saved
+            # action settings are staged until its next explicit restart.
             validate(deepcopy(document), self.path.parent)
-            self.validate_observer(document)
         except ConfigError as exc:
             # Validators can include private paths and argument values in their diagnostics.
             raise self.invalid_candidate(exc) from None
@@ -489,7 +535,9 @@ class Configuration:
         candidate, _, summary = self.prepare(payload, expected, raw, current)
         self.reject_busy_removals(db, current, candidate)
         return {"revision": expected, "summary": summary,
-                "values": self.safe(filtered(preview_values(current, candidate)))}
+                "values": self.safe(filtered(preview_values(current, candidate))),
+                "pending_restart": candidate.get("observer", {}) != self.access["observer_settings"],
+                "observer_actions": self.observer_actions(candidate)}
 
     def diagnose(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"slug", "base_branch"}:
@@ -553,6 +601,7 @@ class Configuration:
         self.reject_busy_removals(db, current, candidate)
         receipt = {"status": "saved", "operator": operator, "origin": origin, "at": timestamp(),
                    "previous_revision": expected, "revision": revision_bytes(updated), "summary": summary,
+                   "pending_restart": candidate.get("observer", {}) != self.access["observer_settings"],
                    "application": "pending" if summary else "unchanged"}
         record = {"signature": signature, "state": "saved", "receipt": receipt}
         if summary:

@@ -841,6 +841,80 @@ class ConfigurationBrowser(BrowserFixture):
         self.page.get_by_role("button", name="Abrir edición").click()
         self.expect(self.page.get_by_role("heading", name="Editar configuración")).to_be_focused()
 
+    def test_edit_installation_validate_save_and_remove_pool(self):
+        from masf.config import read_document
+
+        self.open_editor()
+        image = self.page.get_by_label("Imagen global del runner")
+        self.expect(image).to_be_visible(timeout=2000)
+        image.fill("masf-runner:web-edited")
+        self.page.get_by_label("Acciones del observador", exact=False).select_option("true")
+        self.page.get_by_label("Exigir autenticación", exact=False).select_option("true")
+        use_pool = self.page.get_by_label("Usar pool Docker configurable")
+        use_pool.check()
+        cidr = self.page.get_by_label("CIDR del pool Docker")
+        cidr.fill("10.250.0.1/16")
+        self.page.get_by_label("Prefijo de cada bloque").fill("24")
+        config = self.app.root / "factory.toml"
+        original = config.read_bytes()
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        self.expect(cidr).to_have_attribute("aria-invalid", "true")
+        self.expect(cidr).to_be_focused()
+        self.assertEqual(config.read_bytes(), original)
+        cidr.fill("10.250.0.0/16")
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        summary = self.page.get_by_role("heading", name="Resumen antes de guardar").locator("..")
+        self.expect(summary).to_contain_text("masf-runner:web-edited")
+        self.expect(summary).to_contain_text("10.250.0.0/16")
+        self.expect(summary).to_contain_text("--actions-token-file")
+        with self.page.expect_response("**/v1/configuration/edit"):
+            self.page.get_by_role("button", name="Guardar cambios").click()
+        document, _, _ = read_document(config)
+        self.assertEqual(document["runner"]["image"], "masf-runner:web-edited")
+        self.assertEqual(document["docker"]["network_pool"], {"cidr": "10.250.0.0/16", "prefix_length": 24})
+        self.assertTrue(document["observer"]["actions"]["require_authentication"])
+        self.expect(self.page.get_by_label("Imagen global del runner")).to_have_value("masf-runner:web-edited")
+        self.expect(self.page.get_by_text("Cambios del observador pendientes de reinicio.", exact=True)).to_be_visible()
+        # Saving authentication does not silently change the active access mode.
+        self.expect(self.page.get_by_label("Token del operador")).to_have_count(0)
+        self.capture("40-configuracion-instalacion-guardada")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        self.page.get_by_label("Imagen global del runner").scroll_into_view_if_needed()
+        self.capture("41-configuracion-instalacion-movil", full_page=False)
+        self.page.set_viewport_size({"width": 1440, "height": 1000})
+        self.page.get_by_label("Usar pool Docker configurable").uncheck()
+        self.expect(self.page.get_by_label("CIDR del pool Docker")).to_be_disabled()
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        with self.page.expect_response("**/v1/configuration/edit"):
+            self.page.get_by_role("button", name="Guardar cambios").click()
+        document, _, _ = read_document(config)
+        self.assertNotIn("network_pool", document["docker"])
+        self.assertEqual(self.errors, [])
+
+    def test_installation_save_recovers_the_same_receipt_after_lost_response(self):
+        self.open_editor()
+        self.page.get_by_label("Imagen global del runner").fill("runner:lost-response")
+        self.page.get_by_role("button", name="Validar y revisar cambios").click()
+        keys = []
+
+        def lose_response(route):
+            keys.append(route.request.headers["idempotency-key"])
+            if len(keys) == 1:
+                route.fetch()
+                route.abort()
+            else:
+                route.continue_()
+
+        self.page.route("**/v1/configuration/save", lose_response)
+        self.page.get_by_role("button", name="Guardar cambios").click()
+        with self.page.expect_response("**/v1/configuration/edit"):
+            self.page.get_by_role("button", name="Reintentar el mismo envío").click()
+        self.expect(self.page.get_by_label("Imagen global del runner")).to_have_value("runner:lost-response")
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(list((self.app.root / ".factory.toml.configuration").glob("*.json"))), 1)
+
     def test_add_validate_diagnose_enable_and_observe_application(self):
         self.open_editor()
         slug = "example-org/second"

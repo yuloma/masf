@@ -15,6 +15,7 @@ max_recovery_attempts = 2
 recovery_backoff_seconds = 30
 
 # Opcional. Elige un rango IPv4 libre en el host, la LAN, la VPN y el Engine.
+# También se puede guardar desde Configuración > Instalación tras el preflight.
 # El ejemplo tiene 256 bloques /24 antes de exclusiones.
 # [docker.network_pool]
 # cidr = "10.250.0.0/16"
@@ -22,6 +23,7 @@ recovery_backoff_seconds = 30
 
 [runner]
 # Imagen que se construirá localmente durante la instalación del piloto.
+# Editable desde la web; afecta a nuevas admisiones que hereden esta imagen.
 image = "masf-runner:pilot"
 
 [providers.codex]
@@ -104,6 +106,8 @@ files = ["profiles/postgres.yaml"]
 service = "app"
 
 # Cambiar los ajustes del observador requiere reiniciarlo.
+# Editables desde Configuración > Instalación. El modo activo se conserva hasta
+# reiniciar con --actions-token-file para autenticación, o sin él en otros modos.
 # [observer.actions]
 # enabled = true
 # require_authentication = true

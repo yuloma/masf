@@ -892,10 +892,10 @@ class ObservationServer(ThreadingHTTPServer):
                   "La administración web está deshabilitada en la instalación." if not enabled else None)
         access = {"writable": reason is None, "reason": reason, "actions_mode": self.actions_mode,
                   "requires_authentication": self.actions_mode == "authenticated",
+                  "has_token": actions_token_file is not None,
                   "observer_settings": cfg.get("observer", {})}
         self.configuration = configuration.Configuration(
             config, root, access,
-            lambda value: action_mode(value, actions_token_file, read_only=read_only),
             self.actions.redact if self.actions is not None else lambda value: value,
         )
         super().__init__(("127.0.0.1", listen_port), ObservationHandler)

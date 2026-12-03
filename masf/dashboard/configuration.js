@@ -15,7 +15,11 @@ const origins = { local: "Excepción local", global: "Global", default: "Sin asi
 const modes = { disabled: "Solo observación", local: "Local sin autenticación", authenticated: "Autenticado" };
 const registrationHelp = "Deshabilitar suspende admisiones, nuevos despachos y sondeos ordinarios de PR. Los workers iniciados siguen bajo sus controles y las operaciones de integración iniciadas se reconcilian. Rehabilitar permite continuar con el mismo historial.";
 const policyHelp = "El merge es manual por defecto. El despliegue automático describe el efecto de integrar en este repositorio. Guardar la política no autoriza un merge ni inicia un despliegue.";
-const applicationHelp = "Los límites se leen en el siguiente sondeo o despacho. La admisión nueva toma etiqueta, rama y entorno vigentes. Las etapas conservan las entradas de su intento y la integración vuelve a evaluar su evidencia si cambia el contrato. La configuración del observador requiere reinicio.";
+const applicationHelp = "Los límites se leen en el siguiente sondeo o despacho. La admisión nueva toma etiqueta, rama e imagen vigentes y conserva las excepciones locales. El pool se usa en verificaciones de nuevos despachos; los workers iniciados conservan su configuración, reservas y redes hasta su limpieza habitual. La integración vuelve a evaluar su evidencia si cambia el contrato. Las acciones y la autenticación del observador requieren reinicio.";
+const installationLabels = {
+  "runner.image": "Imagen global del runner", "docker.network_pool": "Pool Docker",
+  "observer.actions.enabled": "Acciones del observador", "observer.actions.require_authentication": "Exigir autenticación",
+};
 
 export function configurationView({ node, fields, section, disclosure, when }) {
   const overview = node("div");
@@ -135,8 +139,10 @@ export function configurationView({ node, fields, section, disclosure, when }) {
       ])], { class: "card" });
     });
     const details = [
-      ["Modo de acciones", modes[access.actions_mode]],
-      ["Autenticación", access.requires_authentication],
+      ["Modo de acciones activo", modes[access.actions_mode]],
+      ["Autenticación activa", access.requires_authentication],
+      ["Modo de acciones guardado", modes[data.observer_actions.configured_mode]],
+      ["Credencial provisionada en este observador", data.observer_actions.credential_available],
       ["Imagen global del runner", data.runner_image],
       ["Pool Docker", data.network_pool ? data.network_pool.cidr + " · /" + data.network_pool.prefix_length : "Sin configurar"],
       ["Bloques reservados", data.network_pool_diagnostic?.reserved],
@@ -161,7 +167,8 @@ export function configurationView({ node, fields, section, disclosure, when }) {
           ["Último modelo efectivo observado", provider.observed?.effective],
           ["Fecha de la observación", provider.observed?.at ? when(provider.observed.at) : null]]),
       ], { class: "card" }))),
-      section("Instalación", [fields(details), node("p", "Administra el modo de acciones, la imagen global y el pool Docker en el registro privado. Para aplicar cambios del observador, reinícialo.")]),
+      section("Instalación", [fields(details),
+        data.pending_restart ? node("ul", data.observer_actions.restart_steps.map(step => node("li", step))) : null]),
     );
   }
 
@@ -198,7 +205,7 @@ export function configurationView({ node, fields, section, disclosure, when }) {
   }
 
   function control(path, text, initial, options = {}) {
-    const { type = "text", hint, minimum, hidden, choices, required = false } = options;
+    const { type = "text", hint, minimum, maximum, hidden, choices, required = false } = options;
     const field = path[0] === "repositories"
       ? "repositories[" + path[1] + "]." + path.slice(2).join(".") : path.join(".");
     if (hidden) return node("p", text + " · valor privado. Edítalo en el registro del operador.");
@@ -216,13 +223,17 @@ export function configurationView({ node, fields, section, disclosure, when }) {
     } else if (type === "json") {
       input = node("textarea", initial == null ? "" : JSON.stringify(initial), { ...attributes, rows: 2, spellcheck: "false" });
     } else {
-      input = node("input", null, { ...attributes, type, ...(minimum == null ? {} : { min: minimum, step: 1 }) });
+      input = node("input", null, { ...attributes, type, ...(minimum == null ? {} : { min: minimum, step: 1 }),
+        ...(maximum == null ? {} : { max: maximum }) });
       if (type === "checkbox") input.checked = Boolean(initial);
       else input.value = initial ?? "";
     }
     const original = type === "checkbox" ? input.checked : input.value;
     controls.push({ path, field, input, error, original, type });
     input.addEventListener("input", invalidate);
+    if (type === "checkbox") {
+      return node("label", [input, node("span", text), help, error], { class: "configuration-checkbox" });
+    }
     return node("label", [node("span", text), input, help, error]);
   }
 
@@ -289,6 +300,7 @@ export function configurationView({ node, fields, section, disclosure, when }) {
         ...providerFields]),
       node("fieldset", [node("legend", "Repositorios y políticas"), repoList,
         node("div", [node("label", ["Nuevo repositorio (propietario/repositorio)", newSlug]), add], { class: "configuration-fields" })]),
+      installationFields(data),
       validate, previewBox,
     ], { class: "configuration-editor", novalidate: "" });
     form.addEventListener("submit", async event => {
@@ -298,7 +310,9 @@ export function configurationView({ node, fields, section, disclosure, when }) {
       const invalid = controls.find(({ input }) => !input.validity.valid);
       if (invalid) {
         showError({ field: invalid.field, message: invalid.input.validity.valueMissing
-          ? "Completa este campo." : "Introduce un entero mayor o igual que " + invalid.input.min + "." });
+          ? "Completa este campo." : invalid.input.max
+            ? "Introduce un entero entre " + invalid.input.min + " y " + invalid.input.max + "."
+            : "Introduce un entero mayor o igual que " + invalid.input.min + "." });
         return;
       }
       try {
@@ -320,6 +334,37 @@ export function configurationView({ node, fields, section, disclosure, when }) {
       }
     });
     editor.replaceChildren(form);
+  }
+
+  function installationFields(data) {
+    const boolean = [["true", "Sí"], ["false", "No"]];
+    const enabled = control(["docker", "network_pool", "enabled"], "Usar pool Docker configurable",
+      Boolean(data.network_pool), { type: "checkbox" });
+    const cidr = control(["docker", "network_pool", "cidr"], "CIDR del pool Docker", data.network_pool?.cidr,
+      { required: true, hint: "Rango IPv4 canónico libre en el host, la LAN, la VPN y el Engine. Ejemplo: 10.250.0.0/16." });
+    const prefix = control(["docker", "network_pool", "prefix_length"], "Prefijo de cada bloque",
+      data.network_pool?.prefix_length ?? 24, { type: "number", minimum: 0, maximum: 30, required: true });
+    const toggle = enabled.querySelector("input");
+    const updatePool = () => {
+      [cidr, prefix].forEach(field => { field.querySelector("input").disabled = !toggle.checked; });
+    };
+    toggle.addEventListener("input", updatePool);
+    updatePool();
+    return node("fieldset", [node("legend", "Instalación"),
+      control(["runner", "image"], "Imagen global del runner", data.runner.editable.image,
+        { required: true, hidden: data.runner.hidden.includes("image"),
+          hint: "Se usa en nuevas admisiones que hereden la imagen global. Las excepciones por repositorio se conservan." }),
+      node("h3", "Acciones y autenticación"),
+      node("div", [
+        control(["observer", "actions", "enabled"], "Acciones del observador", data.observer_actions.enabled, { choices: boolean }),
+        control(["observer", "actions", "require_authentication"], "Exigir autenticación",
+          data.observer_actions.require_authentication, { choices: boolean }),
+      ], { class: "configuration-fields" }),
+      node("p", "Guardar conserva el acceso actual hasta reiniciar el observador. El modo autenticado requiere una credencial privada y --actions-token-file; para los demás modos retira esa opción al reiniciar. El token se provisiona fuera de la web."),
+      node("h3", "Redes de los checks"), enabled,
+      node("div", [cidr, prefix], { class: "configuration-fields" }),
+      node("p", "Sin pool configurable, Docker asigna las redes sin IPAM explícito. Guardar valida el formato; la comprobación de rutas del host y del Engine se realiza con network-preflight desde el host. Las reservas existentes se conservan."),
+    ]);
   }
 
   function repositoryForm(slug, repo, fresh = false) {
@@ -416,11 +461,19 @@ export function configurationView({ node, fields, section, disclosure, when }) {
 
   function collect() {
     const changes = {};
+    const poolEnabled = controls.find(entry => entry.field === "docker.network_pool.enabled").input.checked;
+    let poolChanged = false;
     for (const { path, input, original, type, field } of controls) {
       if (input.disabled) continue;
       const raw = type === "checkbox" ? input.checked : input.value;
-      const newRequired = path[0] === "repositories" && newRepos.has(path[1])
-        && ["enabled", "label", "setup", "checks"].includes(path[2]);
+      // The checkbox selects pool creation/removal; it is not part of the TOML schema.
+      if (field === "docker.network_pool.enabled") {
+        poolChanged = raw !== original;
+        continue;
+      }
+      const newRequired = (path[0] === "repositories" && newRepos.has(path[1])
+        && ["enabled", "label", "setup", "checks"].includes(path[2]))
+        || (path[0] === "docker" && poolEnabled && !baseline.network_pool);
       if (raw === original && !newRequired) continue;
       let value = raw === "" ? null : raw;
       try {
@@ -431,7 +484,7 @@ export function configurationView({ node, fields, section, disclosure, when }) {
             throw Object.assign(new Error("Introduce un número entero válido."), { field });
           }
         }
-        if ((path[0] === "providers" && path[2] === "enabled") || (path[2] === "merge_policy" &&
+        if (path[0] === "observer" || (path[0] === "providers" && path[2] === "enabled") || (path[2] === "merge_policy" &&
             ["enabled", "automatic_deploy"].includes(path[3]))) {
           value = value === null ? null : raw === "true";
         }
@@ -449,6 +502,10 @@ export function configurationView({ node, fields, section, disclosure, when }) {
       }
       target[path.at(-1)] = value;
     }
+    if (poolChanged && !poolEnabled) {
+      changes.docker ||= {};
+      changes.docker.network_pool = null;
+    }
     for (const [slug, remove] of removals) {
       if (!remove) continue;
       changes.repositories ||= {};
@@ -462,14 +519,20 @@ export function configurationView({ node, fields, section, disclosure, when }) {
     const save = node("button", retry ? "Reintentar el mismo envío" : "Guardar cambios", { type: "button" });
     save.addEventListener("click", saveChanges);
     const values = new Map(preview.result.values.map(change => [change.field, change]));
-    const display = value => value == null ? "Heredado o sin configurar" : value === true ? "Sí" : value === false ? "No" : String(value);
+    const display = value => value == null ? "Heredado o sin configurar" : value === true ? "Sí" : value === false ? "No"
+      : typeof value === "object" ? JSON.stringify(value) : String(value);
     previewBox.replaceChildren(node("h3", "Resumen antes de guardar"),
       summary.length ? node("ul", summary.map(item => {
         const change = values.get(item);
-        const title = serviceFields.find(([key]) => item === "service." + key)?.[1] || item;
+        const title = serviceFields.find(([key]) => item === "service." + key)?.[1] || installationLabels[item] || item;
         return node("li", change ? title + " · " + display(change.before) + " → " + display(change.after) : title);
       })) : node("p", "El borrador no cambia el registro."),
-      node("p", applicationHelp), summary.length ? save : node("span"));
+      node("p", applicationHelp),
+      preview.result.pending_restart ? node("div", [
+        node("p", "Modo del observador tras reiniciar: " + modes[preview.result.observer_actions.configured_mode]),
+        node("ul", preview.result.observer_actions.restart_steps.map(step => node("li", step))),
+      ]) : null,
+      summary.length ? save : node("span"));
     if (summary.length) save.focus();
   }
 
@@ -503,7 +566,8 @@ export function configurationView({ node, fields, section, disclosure, when }) {
       retry = null;
       preview = null;
       blockedUntilEdit = false;
-      report("Guardada · aplicación pendiente de confirmación por el controlador.");
+      report("Guardada · aplicación pendiente de confirmación por el controlador."
+        + (receipt.pending_restart ? " Cambios del observador pendientes de reinicio." : ""));
       feedback.focus();
       // The write is confirmed even if the follow-up read has a transport failure.
       previewBox.replaceChildren();

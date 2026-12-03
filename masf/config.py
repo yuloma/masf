@@ -151,7 +151,7 @@ def ipv4_cidr(value, field):
             return ipaddress.IPv4Network(value)
     except ValueError:
         pass
-    raise ConfigError(f"Configuración inválida: {field}: se requiere un CIDR IPv4 canónico")
+    required(False, field, "se requiere un CIDR IPv4 canónico")
 
 
 def network_pool(value):

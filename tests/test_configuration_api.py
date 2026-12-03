@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -83,6 +84,136 @@ enabled = true
             source.write("# external change\n")
         self.request(URL + "/save", external, status=409, key="external-conflict")
 
+    def test_installation_settings_persist_and_observer_changes_wait_for_restart(self):
+        self.start()
+        initial = self.request(URL + "/edit")
+        pool = {"cidr": "10.250.0.0/16", "prefix_length": 24}
+        changes = {"runner": {"image": "masf-runner:next"}, "docker": {"network_pool": pool},
+                   "observer": {"actions": {"enabled": True, "require_authentication": True}}}
+        payload = {"revision": initial["revision"], "changes": changes}
+        original = self.config.read_bytes()
+        with (patch.object(queue, "api", side_effect=AssertionError("unexpected GitHub call")),
+              patch("masf.system.command", side_effect=AssertionError("unexpected command"))):
+            preview = self.request(URL + "/validate", payload)
+            self.assertCountEqual(preview["summary"], ["runner.image", "docker.network_pool",
+                                                     "observer.actions.require_authentication"])
+            self.assertEqual(self.config.read_bytes(), original)
+            saved = self.request(URL + "/save", payload, key="installation-settings")
+            self.assertEqual(self.request(URL + "/save", payload, key="installation-settings"), saved)
+        document, _, _ = read_document(self.config)
+        self.assertEqual(document["runner"]["image"], "masf-runner:next")
+        self.assertEqual(document["docker"]["network_pool"], pool)
+        current = self.request(URL + "/edit")
+        self.assertTrue(current["pending_restart"])
+        self.assertEqual(current["access"]["actions_mode"], "local")
+        self.assertEqual(current["observer_actions"]["configured_mode"], "authenticated")
+        self.assertFalse(current["observer_actions"]["credential_available"])
+        self.assertTrue(current["observer_actions"]["restart_steps"])
+        credentials = self.folder / "operator.json"
+        credentials.touch(mode=0o600)
+        token = "installation-test-token-0000000000"
+        credentials.write_text(json.dumps({"operator": "Operadora", "token": token, "permissions": ["configure"]}))
+        self.start(actions_token_file=credentials)
+        current = self.request()
+        self.assertFalse(current["pending_restart"])
+        self.assertEqual(current["access"]["actions_mode"], "authenticated")
+        self.request(URL + "/edit", status=401)
+        payload = {"revision": current["revision"], "changes": {
+            "observer": {"actions": {"require_authentication": False}}}}
+        self.request(URL + "/save", payload, key="local-after-restart", Authorization="Bearer " + token)
+        self.assertEqual(self.request(URL + "/edit", Authorization="Bearer " + token)["access"]["actions_mode"],
+                         "authenticated")
+        self.start()
+        current = self.request()
+        self.assertEqual(current["access"]["actions_mode"], "local")
+        payload = {"revision": current["revision"], "changes": {
+            "observer": {"actions": {"enabled": False, "require_authentication": False}}}}
+        self.request(URL + "/save", payload, key="disable-after-restart")
+        self.assertEqual(self.request(URL + "/edit")["access"]["actions_mode"], "local")
+        self.start()
+        self.assertEqual(self.request()["access"]["actions_mode"], "disabled")
+        self.request(URL + "/edit", status=403)
+
+    def test_pool_edits_keep_existing_reservations_and_repository_image_exceptions(self):
+        with self.config.open("a") as source:
+            source.write('\n[docker.network_pool]\ncidr = "10.250.0.0/16"\nprefix_length = 24\n')
+        raw = self.config.read_text().replace('setup = []', 'runner_image = "project:fixed"\nsetup = []')
+        self.config.write_text(raw)
+        running, _ = load_revision(self.config)
+        reservation = self.root / "network-pool" / "masf-check-active.json"
+        reservation.parent.mkdir()
+        reservation.write_text(json.dumps({"subnets": {"default": "10.250.0.0/24"},
+                                           "capacity": {"pool": running["docker"]["network_pool"], "available": 255}}))
+        original = reservation.read_bytes()
+        self.start()
+        for index, pool in enumerate(({"cidr": "10.251.0.0/16", "prefix_length": 25}, None)):
+            payload = {"revision": self.request()["revision"], "changes": {
+                "docker": {"network_pool": pool}, "runner": {"image": "global:next"}}}
+            self.request(URL + "/save", payload, key=f"pool-transition-{index}")
+            self.assertEqual(reservation.read_bytes(), original)
+            cfg, _ = load_revision(self.config)
+            self.assertEqual(cfg.get("docker", {}).get("network_pool"), pool)
+            self.assertEqual(cfg["repositories"][0]["runner_image"], "project:fixed")
+        self.assertEqual(running["docker"]["network_pool"], {"cidr": "10.250.0.0/16", "prefix_length": 24})
+
+    @unittest.skipUnless(os.environ.get("MASF_TEST_ENGINE") == "1", "requires local Docker Engine")
+    def test_pool_changes_preserve_live_networks_and_their_normal_cleanup(self):
+        from masf.network_smoke import PSQL, live_profile, test_policy
+        from masf.network_pool import Reservations
+
+        policy = test_policy()
+        if not policy or policy["prefix_length"] >= 30:
+            self.skipTest("requires a test pool with room to increase its prefix")
+        self.start()
+
+        def save_pool(pool, key):
+            self.request(URL + "/save", {"revision": self.request()["revision"],
+                                        "changes": {"docker": {"network_pool": pool}}}, key=key)
+
+        profile = self.folder / "postgres.yaml"
+        profile.write_bytes((Path(__file__).resolve().parents[1] / "examples/profiles/postgres.yaml").read_bytes())
+        base, following = self.folder / "base", self.folder / "following"
+        base.mkdir(mode=0o755)
+        following.mkdir(mode=0o755)
+        setup = [PSQL + ["CREATE TABLE probe (id integer PRIMARY KEY)"]]
+        with patch.dict(os.environ, {"MASF_TEST_NETWORK_STATE_DIR": str(self.root)}):
+            save_pool(policy, "live-original-pool")
+            with live_profile(profile, base, setup=setup, policy=policy) as (_, execute):
+                execute(*PSQL, "INSERT INTO probe VALUES (1)")
+                record, _ = next(Reservations(self.root, {}).records())
+                frozen = record.read_bytes()
+                next_policy = policy | {"prefix_length": policy["prefix_length"] + 1}
+                save_pool(next_policy, "live-resize-pool")
+                with live_profile(profile, following, setup=setup, policy=next_policy):
+                    self.assertEqual(self.request()["network_pool_diagnostic"]["reserved"], 2)
+                    self.assertEqual(record.read_bytes(), frozen)
+                    self.assertEqual(execute(*PSQL, "SELECT count(*) FROM probe"), "1")
+                save_pool(None, "live-remove-pool")
+                self.assertEqual(record.read_bytes(), frozen)
+                self.assertEqual(self.request()["network_pool_diagnostic"]["reserved"], 1)
+                self.assertEqual(execute(*PSQL, "SELECT count(*) FROM probe"), "1")
+            self.assertEqual(list(Reservations(self.root, {}).records()), [])
+
+    def test_installation_validation_identifies_fields_and_never_writes(self):
+        self.start()
+        revision = self.request()["revision"]
+        original = self.config.read_bytes()
+        for changes, field in (
+            ({"runner": {"image": "-invalid"}}, "runner.image"),
+            ({"docker": {"network_pool": {"cidr": "10.250.0.1/16", "prefix_length": 24}}},
+             "docker.network_pool.cidr"),
+            ({"docker": {"network_pool": {"cidr": "10.250.0.0/16", "prefix_length": 31}}},
+             "docker.network_pool.prefix_length"),
+            ({"observer": {"actions": {"require_authentication": "false"}}},
+             "observer.actions.require_authentication"),
+            ({"observer": {"actions": {"token": "never-accepted"}}}, "observer.actions"),
+            ({"observer": {"configuration": {"enabled": False}}}, "observer"),
+        ):
+            with self.subTest(field=field):
+                error = self.request(URL + "/validate", {"revision": revision, "changes": changes}, status=422)
+                self.assertEqual(error["field"], field)
+                self.assertEqual(self.config.read_bytes(), original)
+
     def test_removal_preserves_history_and_rejects_pending_work(self):
         self.start()
         item = {"repo_id": 1, "slug": SLUG, "number": 7, "state": "queued"}
@@ -135,7 +266,8 @@ enabled = true
     def test_privilege_is_separate_and_validation_omits_secrets(self):
         token = "test-config-token-0000000000000000"
         self.config.write_text(self.config.read_text().replace("require_authentication = false", "require_authentication = true")
-                               .replace('checks = [["true"]]', f'checks = [["check", "--token", "{token}"]]'))
+                               .replace('checks = [["true"]]', f'checks = [["check", "--token", "{token}"]]')
+                               .replace('image = "masf-runner:local"', f'image = "runner:{token}"'))
         credentials = self.folder / "operator.json"
         credentials.touch(mode=0o600)
         credentials.write_text(json.dumps({"operator": "Auditor", "token": token, "permissions": ["intervene"]}))
@@ -150,6 +282,7 @@ enabled = true
         headers = {"Authorization": "Bearer " + token}
         data = self.request(URL + "/edit", **headers)
         self.assertIn("checks", data["repositories"][0]["hidden"])
+        self.assertIn("image", data["runner"]["hidden"])
         self.assertNotIn(token, json.dumps(data))
         payload = {"revision": data["revision"], "changes": {"repositories": {SLUG: {"checks": [["ok"], token]}}}}
         error = self.request(URL + "/save", payload, status=422, key="validation-error", **headers)

@@ -32,6 +32,7 @@ CONFIG = f'''
 version = 1
 [service]
 max_build_rounds = 2
+poll_seconds = 60
 [[repositories]]
 slug = "{SLUG}"
 enabled = true
@@ -118,6 +119,15 @@ class ObservationAPI(unittest.TestCase):
                     self.assertEqual(server.actions_mode, expected)
                     self.assertEqual(server.actions is not None, expected != "disabled")
 
+    def test_job_updated_at_comes_from_the_latest_persisted_event(self):
+        self.assertIsNone(self.get(JOB)["data"]["updated_at"])
+        with self.db:
+            self.db.execute("INSERT INTO events(repo_id,number,state,at,detail) VALUES(7,10,'building',?, '{}')",
+                            ("2026-12-02 11:00:00",))
+        self.assertEqual(self.get(JOB)["data"]["updated_at"], "2026-12-02 11:00:00")
+        item = self.get("/v1/jobs")["data"][0]
+        self.assertEqual(item["updated_at"], self.get(JOB)["data"]["updated_at"])
+
     def test_explicit_readonly_start_overrides_local_actions(self):
         self.config.write_text(CONFIG + "\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
         with ObservationServer(self.root, self.config, 0, read_only=True) as server:
@@ -141,6 +151,10 @@ class ObservationAPI(unittest.TestCase):
                     detail = self.get(JOB)["data"]
                     self.assertFalse(detail["actions_enabled"])
                     self.assertEqual(detail["actions_mode"], "disabled")
+                    jobs = self.get("/v1/jobs")["data"]
+                    self.assertTrue(jobs)
+                    self.assertTrue(all(not job["actions_enabled"] and job["actions_mode"] == "disabled"
+                                        for job in jobs))
                     self.get(JOB + "/actions", 404)
                     self.assertEqual(request(self.port, JOB + "/actions", "POST")[0], 405)
                 finally:
@@ -486,6 +500,8 @@ class ObservationAPI(unittest.TestCase):
             self.assertEqual(observe.observe(self.db, queue.api, cfg, {SLUG: 7}), 0)
             snapshot = self.get(PULL)["data"]
             original = snapshot["ci"]
+            self.assertEqual(snapshot["poll_seconds"], 60)
+            self.assertEqual(original["sha"], snapshot["head"]["sha"])
             endpoint = f"{REPO}/commits/{PILOT_HEAD}/check-runs"
             github.failures[endpoint, 1] = ProcessError("temporary", "HTTP/2 503 Unavailable\n\n{}", "HTTP 503")
             self.assertGreater(observe.observe(self.db, queue.api, cfg, {SLUG: 7}), 0)

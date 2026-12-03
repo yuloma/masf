@@ -30,24 +30,26 @@ OPERATOR = "Operadora de prueba"
 
 
 class DashboardFixture:
-    def start_dashboard(self, *, local=False, permissions=None, operator=OPERATOR):
+    def start_dashboard(self, *, local=False, permissions=None, operator=OPERATOR, read_only=False):
         config = self.root / "factory.toml"
         global_config, repo, _ = factory.CONFIG.read_text().split("[[repositories]]", 2)
         config.write_text(global_config + "[[repositories]]" + repo.replace("enabled = false", "enabled = true"))
         auth = self.root / "actions.json"
+        token_file = None
         if local:
             with config.open("a") as source:
                 source.write("\n[observer.actions]\nenabled = true\nrequire_authentication = false\n")
-            auth = None
-        else:
+        elif not read_only:
             auth.touch(mode=0o600)
             auth.write_text(json.dumps({"operator": operator, "token": TOKEN,
                                         "permissions": ["intervene"] if permissions is None else permissions}))
+            token_file = auth
         for patcher in (patch("masf.queue.api", lambda *args, **kwargs: worker.api(*args, **kwargs)),
                         patch.dict(os.environ, {"MASF_JOBS_DIR": str(self.root / "jobs")})):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.server = ObservationServer(self.root / "state", config, 0, auth)
+        self.server = ObservationServer(self.root / "state", config, 0, token_file,
+                                        read_only=read_only)
         self.port = self.server.server_port
         runner = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
         runner.start()

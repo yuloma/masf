@@ -114,6 +114,7 @@ def registry(cfg):
         visible[key] = public.fields(repo, "slug enabled label base_branch")
     return visible, {"service": {
         "max_build_rounds": service.get("max_build_rounds"),
+        "poll_seconds": service.get("poll_seconds"),
         "max_ci_technical_retries": service.get("max_ci_technical_retries", 2),
         "max_recovery_attempts": service.get("max_recovery_attempts", 2),
     }}
@@ -453,11 +454,14 @@ class View:
         job = decode(row)
         identity = row["repo_id"], row["number"]
         event_id = None
+        updated_at = None
         revision_id = None
         if "events" in self.tables:
-            event_id = self.db.execute(
-                "SELECT max(id) FROM events WHERE repo_id=? AND number=?", identity,
-            ).fetchone()[0]
+            event = self.db.execute(
+                "SELECT id,at FROM events WHERE repo_id=? AND number=? ORDER BY id DESC LIMIT 1", identity,
+            ).fetchone()
+            if event:
+                event_id, updated_at = event["id"], event["at"]
             revision_id = revision_event(self.db, identity)
         active = None
         latest = None
@@ -531,6 +535,7 @@ class View:
             ),
             "active_attempt": attempt, "last_attempt_id": public.scalar(latest["id"]) if latest else None,
             "last_event_id": event_id,
+            "updated_at": public.scalar(updated_at),
             "revision": revision(job, revision_id),
             "base_sha": public.scalar(job.get("base")), "candidate_sha": public.scalar(job.get("candidate")),
             "published_sha": public.scalar(job.get("published_head")),
@@ -674,7 +679,8 @@ class View:
                                      (row["repo_id"], row["number"], row["sha"])).fetchone()
         return value | {
             "source_observation": self.source_errors(row["slug"], row["number"]),
-            "ci": public.snapshot(decode(ci_row)) if ci_row else None,
+            "poll_seconds": self.cfg["service"]["poll_seconds"],
+            "ci": {"sha": row["sha"], **public.snapshot(decode(ci_row))} if ci_row else None,
         }
 
 
@@ -747,9 +753,11 @@ class ObservationHandler(BaseHTTPRequestHandler):
                 return
             with closing(connect_readonly(self.server.root)) as db:
                 payload = View(db, self.server.root, self.server.config).dispatch(segments[2:], Query(query))
-            if len(segments) == 5 and segments[2] == "jobs":
-                payload["data"].update(actions_enabled=self.server.actions is not None,
-                                       actions_mode=self.server.actions_mode)
+            if segments[2] == "jobs" and len(segments) in (3, 5):
+                jobs = payload["data"] if len(segments) == 3 else [payload["data"]]
+                for job in jobs:
+                    job.update(actions_enabled=self.server.actions is not None,
+                               actions_mode=self.server.actions_mode)
             self.respond(200, payload, head=head)
         except (RequestError, ActionError) as exc:
             self.respond(exc.status, {"error": {"code": exc.code, "message": exc.message}}, head=head)

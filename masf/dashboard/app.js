@@ -2,6 +2,8 @@ const base = "/dashboard/";
 const params = new URLSearchParams(location.search);
 const slug = params.get("repo") || "";
 const state = params.get("state") || "";
+const search = (params.get("q") || "").trim();
+const layout = params.get("layout") === "list" ? "list" : "";
 const selected = ["intervention", "pulls"].includes(params.get("view")) ? params.get("view") : "";
 const jobID = identity(params.get("job"));
 const pullID = identity(params.get("pull"));
@@ -11,23 +13,22 @@ const notice = document.querySelector("#notice");
 const freshness = document.querySelector("#freshness");
 const refreshButton = document.querySelector("#refresh");
 
-const groups = {
-  queued: "En cola",
-  active: "Activos",
-  blocked: "Bloqueados",
-  done: "Terminados",
-};
+// Visual projection only. These groups never drive controller transitions.
+const columns = [
+  { key: "work", title: "En curso", states: ["planning", "building", "retry_wait"] },
+  { key: "attention", title: "Requiere atención", states: ["needs_input", "blocked"] },
+  { key: "verify", title: "Verificación", states: ["checking", "reviewing"] },
+  { key: "integrate", title: "Integración", states: ["publishing", "pr_open", "merge_review"] },
+  { key: "queued", title: "En cola", states: ["queued"] },
+  { key: "done", title: "Terminados", states: ["merged", "closed", "cancelled"] },
+  { key: "other", title: "Otros estados", states: [] },
+];
+const jobColumns = new Map(columns.flatMap(column => column.states.map(state => [state, column.key])));
 const states = {
   queued: "En cola", planning: "Planificación", building: "Construcción", checking: "Comprobaciones",
   reviewing: "Revisión", publishing: "Publicación", retry_wait: "En espera de reintento",
   pr_open: "PR abierto", merge_review: "Revisión de integración", needs_input: "Requiere intervención", blocked: "Bloqueado",
   merged: "Fusionado", closed: "Cerrado", cancelled: "Cancelado",
-};
-const categories = {
-  queued: "queued", planning: "active", building: "active", checking: "active", reviewing: "active",
-  publishing: "active", retry_wait: "active", pr_open: "active", merge_review: "active",
-  needs_input: "blocked", blocked: "blocked",
-  merged: "done", closed: "done", cancelled: "done",
 };
 const roles = { plan: "Planificación", build: "Construcción", checks: "Comprobaciones", review: "Revisión",
   publish: "Publicación", merge_review: "Revisión de integración" };
@@ -43,6 +44,8 @@ const eventNames = {
   ci_state: "Cambio de CI", pr_head: "Cambio de head", pr_discovered: "PR observado",
   pr_state: "Cambio de estado del PR", observation_error: "Error de sondeo",
   observation_recovered: "Sondeo recuperado", required_checks: "Cambio de checks requeridos",
+  decision_accepted: "Decisión aceptada", decision_applied: "Decisión aplicada",
+  decision_rejected: "Decisión rechazada",
 };
 const decisionNames = {
   record_manual_merge: "Registrar decisión de integración manual", retry_merge_review: "Repetir revisión de integración",
@@ -99,14 +102,18 @@ function when(item) {
 
 function route(options = {}) {
   const query = new URLSearchParams();
-  for (const [key, item] of Object.entries({ repo: slug, state, view: selected, ...options })) {
+  for (const [key, item] of Object.entries({ repo: slug, state, view: selected, q: search, layout, ...options })) {
     if (item) query.set(key, item);
   }
   return base + (query.size ? "?" + query : "");
 }
 
 function anchor(text, href) {
-  return node("a", text, { href });
+  const url = new URL(href, location.href);
+  const external = ["http:", "https:"].includes(url.protocol) && url.origin !== location.origin;
+  return node("a", text, { href, ...(external && {
+    target: "_blank", rel: "noopener noreferrer", title: "Se abre en una pestaña nueva",
+  }) });
 }
 
 function github(text, href) {
@@ -233,7 +240,10 @@ async function collection(path, signal, filters = {}) {
   let offset = 0;
   do {
     query.set("offset", offset);
-    const page = await request(path + "?" + query, signal);
+    const page = await request(path + "?" + query, signal).catch(error => {
+      if (!offset) throw error;
+      throw new Error("Lectura incompleta", { cause: error });
+    });
     entries.push(...page.data);
     const next = page.pagination.next_offset;
     if (next !== null && (!Number.isSafeInteger(next) || next <= offset)) throw new Error("Paginación inválida");
@@ -266,7 +276,7 @@ async function read(signal) {
     const { data: job } = await request(path, signal);
     const [attempts, events, ci, actions] = await Promise.all([
       collection(path + "/attempts", signal), collection(path + "/events", signal),
-      job.pr ? readPull(job.repo_id + "/" + job.pr.number, signal, false) : null,
+      job.pr?.number ? readPull(job.repo_id + "/" + job.pr.number, signal, false) : null,
       readActions(signal, job),
       readReceipt(signal, job),
     ]);
@@ -325,12 +335,22 @@ function select(name, title, choices, current) {
 function filterForm(repositories, data) {
   const slugs = [...new Set([slug, ...repositories.map(repo => repo.slug), ...data.map(repo => repo.slug)])]
     .filter(Boolean).sort();
-  return node("form", [
-    selected ? node("input", null, { type: "hidden", name: "view", value: selected }) : null,
+  const searchInput = node("input", null, { type: "search", name: "q", value: search });
+  const form = node("form", [
+    selected ? null : node("label", [node("span", "Buscar trabajos"), searchInput]),
     select("repo", "Repositorio", [["", "Todos"], ...slugs.map(repo => [repo, repo])], slug),
     selected ? null : select("state", "Estado", [["", "Todos"], ...Object.entries(states)], state),
-    node("button", "Filtrar", { type: "submit" }),
+    node("button", "Filtrar", { type: "submit", name: "filter" }),
   ], { class: "filters", method: "get", action: base });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const filters = new FormData(form);
+    location.assign(route({
+      repo: filters.get("repo"), state: filters.get("state"),
+      q: selected ? search : searchInput.value.trim(),
+    }));
+  });
+  return form;
 }
 
 function interventionType(job) {
@@ -339,42 +359,220 @@ function interventionType(job) {
   return "Bloqueo";
 }
 
-function jobRow(job) {
-  const id = job.repo_id + "/" + job.number;
+function interventionLabel(job) {
+  if (job.intervention.head_conflict) return "Aceptar head";
+  if (job.intervention.scope_changed) return "Confirmar alcance";
+  if (job.intervention.questions.length) return "Responder pregunta";
+  if (job.intervention.protected_paths?.length) return "Autorizar rutas";
+  return "Revisar intervención";
+}
+
+function interventionLink(job) {
+  const link = jobSectionLink(job, job.intervention.head_conflict ? "Aceptar head" : "Revisar intervención", "intervention");
+  link.className = "intervention-link";
+  return link;
+}
+
+function jobURL(job) {
+  return route({ job: job.repo_id + "/" + job.number });
+}
+
+function jobTitle(job) {
+  const title = anchor("#" + job.number + " · " + value(job.title, "Sin título registrado"), jobURL(job));
+  title.className = "job-title";
+  return title;
+}
+
+function jobSectionLink(job, title, section) {
+  return node("a", title, {
+    href: jobURL(job) + "#" + section,
+    "aria-label": title + " del trabajo #" + job.number + " de " + job.slug,
+  });
+}
+
+function jobTone(job) {
+  switch (jobColumns.get(job.state)) {
+    case "work": return "active";
+    case "attention": return "blocked";
+    case "verify": return "verify";
+    case "integrate": return "integrate";
+    case "done": return "done";
+    default: return "";
+  }
+}
+
+function timeLabel(item) {
+  const date = dateValue(item);
+  if (!Number.isFinite(date.getTime())) return value(item);
+  return node("time", when(item), { datetime: date.toISOString() });
+}
+
+function jobCheckSummary(job) {
+  const report = job.checks;
+  if (!report) return job.ci ? "CI registrado · consultar evidencia" : "Sin comprobación registrada";
+  const candidate = job.candidate_sha || job.published_sha;
+  if (!candidate || report.sha !== candidate) return "Comprobación de otro SHA o sin SHA verificable";
+  if (report.passed === true) return "Comprobación local correcta";
+  if (report.passed === false) return "Comprobación local fallida";
+  return "Resultado local desconocido";
+}
+
+function jobCard(job) {
+  const intervention = job.intervention;
+  const retrying = job.state === "retry_wait";
+  const reason = intervention?.reason || job.reason;
+  const next = intervention?.retry_stage || job.recovery?.stage;
+  const attempt = job.active_attempt;
+  const terminal = jobColumns.get(job.state) === "done";
+  const executing = ["planning", "building", "checking", "reviewing", "publishing", "merge_review"].includes(job.state);
   return node("li", [
     node("div", [
-      anchor("#" + job.number + " · " + value(job.title, "Sin título registrado"), route({ job: id })),
-      job.reason && job.intervention.pending ? node("p", job.reason, { class: "meta" }) : null,
-      node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number, job.pr?.url)], { class: "links meta" }),
+      node("div", [node("p", job.slug, { class: "job-repo meta" }),
+        badge(label(states, job.state), jobTone(job))], { class: "card-heading" }),
+      node("h3", jobTitle(job)),
+    ], { class: "job-identity" }),
+    intervention?.pending ? node("div", [
+      node("strong", interventionType(job)),
+      node("p", value(reason || intervention.questions[0]?.text, "Motivo sin registrar")),
+      node("p", next ? "Reanudación prevista · " + label(roles, next) : "Revisar el contexto registrado"),
+    ], { class: "card-callout" }) : null,
+    retrying ? node("div", [
+      node("strong", "Reintento automático"),
+      node("p", ["Programado · ", timeLabel(job.recovery?.next_at || job.retry_at)]),
+      next ? node("p", "Reanudación prevista · " + label(roles, next)) : null,
+      reason ? node("p", reason) : null,
+    ], { class: "card-callout retry" }) : null,
+    node("div", [
+      !terminal && (job.stage || attempt?.provider) ? node("p", [
+        job.stage ? label(roles, job.stage) : null, job.stage && attempt?.provider ? " · " : null,
+        attempt?.provider || null,
+      ], { class: "meta" }) : null,
+      !terminal && attempt?.started_at != null ? node("p",
+        ["Inicio del intento activo · ", timeLabel(attempt.started_at)], { class: "meta" })
+        : job.updated_at ? node("p", ["Actividad · ", timeLabel(job.updated_at)], { class: "meta" })
+          : executing ? node("p", "Sin inicio de intento registrado", { class: "meta" }) : null,
+      node("p", jobCheckSummary(job), { class: "meta" }),
+    ], { class: "job-facts" }),
+    node("div", [
+      job.pr ? github("PR #" + job.pr.number, job.pr.url) || "PR #" + job.pr.number
+        : node("span", "Sin PR vinculado", { class: "meta" }),
+      jobSectionLink(job, "Ver evidencia", "timeline"),
+      intervention?.pending && (job.actions_enabled
+        ? interventionLink(job)
+        : node("span", "Solo observación", { class: "meta" })),
+    ].filter(Boolean), { class: "links card-links" }),
+  ], { class: "job-card" + (terminal ? " is-terminal" : "") });
+}
+
+function displayedJobs(jobs) {
+  const query = search.toLocaleLowerCase("es");
+  const unique = new Map(jobs.map(job => [job.repo_id + "/" + job.number, job]));
+  const number = query.match(/^#?(\d+)$/)?.[1];
+  return [...unique.values()].filter(job => !query || String(job.number) === number
+    || [job.title, job.slug].some(text => String(text ?? "").toLocaleLowerCase("es").includes(query)));
+}
+
+const columnLimits = new Map();
+const columnPageSize = 10;
+
+function newestJobs(jobs) {
+  const activity = job => {
+    const stamp = dateValue(job.updated_at || job.active_attempt?.started_at).getTime();
+    return Number.isFinite(stamp) ? stamp : -Infinity;
+  };
+  return [...jobs].sort((left, right) => {
+    const recent = activity(right) - activity(left);
+    return (Number.isNaN(recent) ? 0 : recent)
+      || (right.last_event_id || 0) - (left.last_event_id || 0)
+      || right.number - left.number || String(left.slug).localeCompare(String(right.slug));
+  });
+}
+
+function stageColumn(column, jobs) {
+  const id = "column-" + column.key;
+  const limit = columnLimits.get(column.key) || columnPageSize;
+  const ordered = newestJobs(jobs);
+  const shown = ordered.slice(0, limit);
+  const more = Math.min(columnPageSize, ordered.length - shown.length);
+  const controls = [];
+  if (more) {
+    const expand = node("button", "Ver " + more + " más", {
+      type: "button", name: "more-" + column.key, "aria-controls": id + "-cards",
+    });
+    expand.addEventListener("click", () => { columnLimits.set(column.key, limit + columnPageSize); paint(); });
+    controls.push(expand);
+  }
+  if (shown.length > columnPageSize) {
+    const collapse = node("button", "Mostrar solo 10", {
+      type: "button", name: "less-" + column.key, "aria-controls": id + "-cards",
+    });
+    collapse.addEventListener("click", () => { columnLimits.delete(column.key); paint(); });
+    controls.push(collapse);
+  }
+  return node("section", [
+    node("div", [node("h2", column.title, { id }),
+      node("span", String(jobs.length), { class: "column-count", "aria-label": jobs.length + " trabajos" })],
+    { class: "column-header" }),
+    shown.length ? node("ul", shown.map(jobCard), { class: "card-stack", id: id + "-cards" })
+      : node("p", "Sin trabajos", { class: "column-empty meta" }),
+    jobs.length > columnPageSize ? node("div", [
+      node("p", "Mostrando " + shown.length + " de " + jobs.length, { class: "meta", "aria-live": "polite" }),
+      ...controls,
+    ], { class: "column-controls" }) : null,
+  ], { class: "board-column " + column.key + (!jobs.length ? " is-empty" : ""), "aria-labelledby": id });
+}
+
+function jobBoard(buckets) {
+  const visible = columns.filter(column => column.key !== "other" || buckets.get("other").length);
+  return node("div", visible.map(column => stageColumn(column, buckets.get(column.key))), {
+    class: "board board-lanes",
+  });
+}
+
+function interventionList(jobs) {
+  const items = jobs.map(job => node("li", [
+    node("div", [
+      node("p", job.slug, { class: "meta" }), jobTitle(job),
+      job.reason ? node("p", job.reason, { class: "meta" }) : null,
+      node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number, job.pr?.url),
+        jobSectionLink(job, "Ver evidencia", "timeline"),
+        job.actions_enabled ? interventionLink(job) : null],
+      { class: "links meta" }),
     ]),
-    badge(selected === "intervention" ? interventionType(job) : label(states, job.state), categories[job.state]),
-  ]);
+    badge(interventionType(job), jobTone(job)),
+  ]));
+  return nonempty(items.length ? [node("ul", items, { class: "rows panel" })] : [],
+    "No hay intervenciones pendientes para esta selección.");
 }
 
 function jobsPage({ repositories, jobs }) {
   const intervention = selected === "intervention";
-  const counts = Object.entries(groups).map(([key, title]) => node("div", [
-    node("strong", String(jobs.filter(job => categories[job.state] === key).length)), title,
-  ], { class: "stat" }));
-  const byRepo = new Map();
-  for (const job of jobs) {
-    if (!byRepo.has(job.slug)) byRepo.set(job.slug, []);
-    byRepo.get(job.slug).push(job);
-  }
+  const shown = displayedJobs(jobs);
+  const buckets = new Map(columns.map(column => [column.key, []]));
+  for (const job of shown) buckets.get(jobColumns.get(job.state) || "other").push(job);
+  const finished = buckets.get("done").length;
+  const active = shown.length - finished - buckets.get("queued").length;
+  const count = (amount, singular, plural) => amount + " " + (amount === 1 ? singular : plural);
+  const layoutLinks = node("nav", [["", "Tablero"], ["list", "Listado"]].map(([key, title]) =>
+    node("a", title, { href: route({ layout: key }), ...(layout === key && { "aria-current": "page" }) })),
+  { class: "layout-switch", "aria-label": "Presentación de trabajos" });
   return [
-    node("h1", intervention ? "Intervenciones pendientes" : "Trabajos de la fábrica"),
+    node("div", [
+      node("h1", intervention ? "Intervenciones pendientes" : "Trabajos de la fábrica"),
+      intervention ? null : layoutLinks,
+    ], { class: "page-heading" }),
     filterForm(repositories, jobs),
-    intervention ? null : node("div", counts, { class: "summary-grid" }),
-    nonempty([...byRepo.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([repo, entries]) => {
-      const remaining = entries.filter(job => !Object.hasOwn(groups, categories[job.state]));
-      const lists = Object.entries(groups).map(([key, title]) => {
-        const items = entries.filter(job => categories[job.state] === key);
-        return items.length ? node("div", [node("h3", title), node("ul", items.map(jobRow), { class: "rows" })]) : null;
-      });
-      return section(repo, intervention ? node("ul", entries.map(jobRow), { class: "rows" }) : [
-        lists, remaining.length ? node("ul", remaining.map(jobRow), { class: "rows" }) : null,
-      ], "repo");
-    }), intervention ? "No hay intervenciones pendientes para esta selección." : "No hay trabajos para estos filtros."),
+    intervention ? interventionList(shown) : [
+      node("p", [count(shown.length, "trabajo", "trabajos"),
+        count(active, "activo", "activos"), count(finished, "terminado", "terminados"),
+        ...(buckets.get("queued").length ? [count(buckets.get("queued").length, "en cola", "en cola")] : []),
+      ].join(" · "), { class: "result-count meta" }),
+      shown.length ? null : node("p", slug || state || search
+        ? "No hay trabajos para estos filtros." : "La cola de trabajos está vacía.", { class: "empty-state" }),
+      layout === "list"
+        ? (shown.length ? node("ul", shown.map(jobCard), { class: "jobs-list card-stack" }) : null)
+        : jobBoard(buckets),
+    ],
   ];
 }
 
@@ -383,23 +581,64 @@ const failures = new Set(["failure", "error", "timed_out", "cancelled", "action_
 const ciStates = {
   pending: ["CI pendiente", ""], running: ["CI en ejecución", "active"], failed: ["CI fallido", "failed"],
   success: ["CI correcto", "done"], blocked: ["CI pendiente de intervención", "blocked"],
+  unknown: ["CI desconocido", ""], stale: ["CI desactualizado", "blocked"], wrongHead: ["CI de otro SHA", "blocked"],
 };
+const ciSources = ["check_runs", "commit_statuses", "workflow_runs", "branch_protection", "branch_rules"];
 
-function ciStatus(snapshot, job, head) {
+function ciObservation(pull) {
+  const snapshot = pull.ci;
+  const head = pull.head?.sha;
+  if (!snapshot || !head || !snapshot.sha) return "unknown";
+  if (snapshot.sha !== head) return "wrongHead";
+  const observed = dateValue(snapshot.observed_at).getTime();
+  const prObserved = dateValue(pull.observed_at).getTime();
+  if (!Number.isFinite(observed) || !Number.isFinite(prObserved) || !(pull.poll_seconds > 0)) return "unknown";
+  const freshnessWindow = 2 * pull.poll_seconds * 1000;
+  const errors = { ...pull.errors, ...snapshot.errors };
+  if (readStale || observed < prObserved || Date.now() - observed > freshnessWindow
+      || Object.keys(pull.source_observation?.errors || {}).length
+      || Object.keys(errors).some(source => ciSources.includes(source) || source === "pr_detail"
+        || source.startsWith("jobs:"))) return "stale";
+  if (!ciSources.every(source => snapshot.last_success_at?.[source] === snapshot.observed_at)) return "unknown";
+  return "current";
+}
+
+function ciStatus(pull, job) {
+  const observation = ciObservation(pull);
+  if (observation !== "current") return ciStates[observation];
   if (job?.intervention?.pending && (job.intervention.ci || job.repair)) return ciStates.blocked;
+  const { checks, runs, required } = pull.ci;
   const current = [
-    ...Object.values(snapshot?.checks || {}).filter(check => check.current !== false),
-    ...Object.values(snapshot?.runs || {}).filter(run => run.current !== false).map(run => run.run || run),
+    ...Object.values(checks || {}).filter(check => check.current === true),
+    ...Object.values(runs || {}).filter(run => run.current === true).map(run => run.run || run),
   ];
-  const local = job?.ci?.sha === head ? job?.ci : null;
-  const observed = current.length ? current : local?.checks || [];
-  if (observed.some(item => (item.phase || item.status) === "in_progress")) return ciStates.running;
-  if (observed.some(item => failures.has(item.conclusion)) || (!current.length && local?.state === "failed")) return ciStates.failed;
-  if (local?.state === "success" && !current.length) return ciStates.success;
-  if (current.length && snapshot?.required?.known && !snapshot.required.missing?.length && !snapshot.required.unverified?.length
-      && current.every(item => passing.has(item.conclusion))) return ciStates.success;
-  if (local?.state === "success" && current.every(item => passing.has(item.conclusion))) return ciStates.success;
-  return ciStates.pending;
+  if (current.some(item => failures.has(item.conclusion))) return ciStates.failed;
+  if (current.some(item => (item.phase || item.status) === "in_progress")) return ciStates.running;
+  if (required?.missing?.length || current.some(item =>
+    ["pending", "queued", "waiting", "requested"].includes(item.phase || item.status))) return ciStates.pending;
+  if (required?.known !== true || !Array.isArray(required.missing) || !Array.isArray(required.unverified)
+      || required.unverified.length || !current.length) return ciStates.unknown;
+  return current.every(item => (item.phase || item.status) === "completed" && passing.has(item.conclusion))
+    ? ciStates.success : ciStates.unknown;
+}
+
+function integrationStatus(job, pull) {
+  const evaluation = job?.merge_evaluation;
+  const intervention = job?.merge_intervention;
+  const matches = binding => Boolean(pull.head?.sha && pull.base?.sha
+    && binding?.head === pull.head.sha && binding?.base === pull.base.sha);
+  const review = evaluation?.result?.decision;
+  const verdicts = { auto_merge: "Recomendación de integración automática", human_required: "Requiere revisión humana" };
+  const reasons = matches(intervention?.binding) ? intervention.reasons
+    : matches(evaluation?.binding) ? evaluation.reasons : [];
+  return fields([
+    ["Revisión de integración", evaluation && !matches(evaluation.binding)
+      ? "Evaluación de otro contexto" : label(verdicts, review)],
+    ["Política de integración", evaluation?.policy?.enabled == null ? "Sin evaluación registrada"
+      : (evaluation.policy.enabled ? "Automática habilitada en la evaluación" : "Automática deshabilitada en la evaluación")],
+    ["Bloqueos registrados", reasons?.join(" · ") || (job?.intervention?.pending
+      ? value(job.intervention.reason, "Intervención pendiente") : "Sin bloqueo registrado para este contexto")],
+  ]);
 }
 
 function pullList({ repositories, pulls, jobs }) {
@@ -415,13 +654,14 @@ function pullList({ repositories, pulls, jobs }) {
           anchor(pull.slug + " #" + pull.number, route({ pull: id })),
           node("div", [github("PR en GitHub", pull.url), job ? anchor("Trabajo #" + job.number,
             route({ job: job.repo_id + "/" + job.number })) : null], { class: "links meta" }),
-          node("p", ["Head ", sha(pull.head?.sha)], { class: "meta" }),
-          Object.keys(pull.ci?.errors || {}).length || Object.keys(pull.source_observation?.errors || {}).length
-            ? node("p", "Sondeo con errores", { class: "meta" }) : null,
+          fields([["Head", sha(pull.head?.sha)], ["Observación del PR", when(pull.observed_at)],
+            ["Observación de CI", when(pull.ci?.observed_at)]]),
+          errorList({ ...pull.source_observation?.errors, ...pull.errors, ...pull.ci?.errors }),
+          integrationStatus(job, pull),
         ]),
-        badge(...ciStatus(pull.ci, job, pull.head?.sha)),
+        badge(...ciStatus(pull, job)),
       ]);
-    }), { class: "rows panel" })] : [], "No hay PR abiertos para esta selección."),
+    }), { class: "rows panel pull-list" })] : [], "No hay PR abiertos para esta selección."),
   ];
 }
 
@@ -455,7 +695,7 @@ function diagnostic(record) {
   ]);
 }
 
-function checkRow(check, head, observed) {
+function checkRow(check, head, observed, isCurrent = false) {
   const links = new Set([check.html_url, check.details_url, check.run_url, check.job_url, check.target_url,
     check.url, check.attempt_url, check.log_url, check.check_run_url, check.workflow_url].filter(Boolean));
   return node("li", [
@@ -463,7 +703,7 @@ function checkRow(check, head, observed) {
       node("strong", value(check.name)),
       fields([["Estado", label(statuses, check.status || check.phase)], ["Conclusión", check.conclusion],
         ["SHA", sha(head)], ["Intento", check.attempt ?? check.run_attempt],
-        ["Última observación", when(observed)], ["Vigencia", check.current === false ? "Histórico" : "Vigente"]]),
+        ["Última observación", when(observed)], ["Vigencia", check.current === false ? "Histórico" : (isCurrent ? "Observado en el head actual" : "Sin vigencia verificada")]]),
       node("div", [...links].map((url, index) => github(index ? "Otra evidencia en GitHub" : "Ver en GitHub", url)),
         { class: "links meta" }),
       check.diagnostic ? disclosure("Diagnóstico del check", diagnostic(check.diagnostic)) : null,
@@ -471,7 +711,7 @@ function checkRow(check, head, observed) {
   ]);
 }
 
-function snapshotCard(snapshot, head) {
+function snapshotCard(snapshot, head, current) {
   const checks = Object.values(snapshot.checks || {});
   const runs = Object.values(snapshot.runs || {}).map(run => ({
     ...(run.run || {}), current: run.current, phase: run.phase, attempt: run.attempt,
@@ -489,10 +729,10 @@ function snapshotCard(snapshot, head) {
     unverified.length ? node("p", "Origen pendiente de verificar · " + unverified.map(item => item.name).join(", ")) : null,
     errorList(snapshot.errors),
     node("h3", "Checks"),
-    node("ul", checks.map(check => checkRow(check, snapshot.sha, snapshot.observed_at)), { class: "rows" }),
+    node("ul", checks.map(check => checkRow(check, snapshot.sha, snapshot.observed_at, current)), { class: "rows" }),
     checks.length ? null : node("p", "Sin checks observados.", { class: "meta" }),
     node("h3", "Workflows"),
-    node("ul", runs.map(run => checkRow(run, snapshot.sha, snapshot.observed_at)), { class: "rows" }),
+    node("ul", runs.map(run => checkRow(run, snapshot.sha, snapshot.observed_at, current)), { class: "rows" }),
     runs.length ? null : node("p", "Sin workflows observados.", { class: "meta" }),
   ], { class: "snapshot" });
 }
@@ -502,11 +742,14 @@ function ciHistory({ pull, snapshots }, job) {
   const ordered = [...snapshots].sort((left, right) =>
     Number(right.sha === head) - Number(left.sha === head) || String(right.observed_at).localeCompare(String(left.observed_at)));
   return [
-    badge(...ciStatus(pull.ci, job, head)),
+    badge(...ciStatus(pull, job)),
     fields([["Head observado", sha(head)], ["Último sondeo del PR", when(pull.observed_at)],
       ["Cambio de errores del repositorio", when(pull.source_observation?.changed_at)]]),
-    errorList(pull.errors), errorList(pull.source_observation?.errors),
-    nonempty(ordered.map(record => snapshotCard(record, head)), "Aún no se observaron checks ni workflows para este PR."),
+    errorList({ ...pull.source_observation?.errors, ...pull.errors, ...pull.ci?.errors }),
+    integrationStatus(job, pull),
+    nonempty(ordered.map(record => snapshotCard(record, head, record.sha === head
+      && record.observed_at === pull.ci?.observed_at && ciObservation(pull) === "current")),
+    "Aún no se observaron checks ni workflows para este PR."),
   ];
 }
 
@@ -526,11 +769,13 @@ function explanation(record, job) {
   return [
     node("h3", "Resumen del razonamiento"),
     node("p", value(report.summary, label(availability, report.availability))),
-    fields([["Motivo de reintento o bloqueo", report.reason || record.error], ["Procedencia del resumen", report.source]]),
-    report.decisions?.length ? [node("h3", "Decisiones"), textList(report.decisions)] : null,
-    report.criteria?.length ? [node("h3", "Criterios considerados"), textList(report.criteria)] : null,
-    report.evidence?.length ? [node("h3", "Evidencia consultada"),
-      node("ul", report.evidence.map((ref, index) => reference(job, ref, index)))] : null,
+    report.reason || record.error ? node("p", report.reason || record.error, { class: "card-callout" }) : null,
+    report.decisions?.length || report.criteria?.length || report.evidence?.length ? disclosure("Criterios y evidencia consultada", [
+      report.source ? node("p", "Origen · " + report.source, { class: "meta" }) : null,
+      report.decisions?.length ? [node("h3", "Decisiones"), textList(report.decisions)] : null,
+      report.criteria?.length ? [node("h3", "Criterios considerados"), textList(report.criteria)] : null,
+      report.evidence?.length ? node("ul", report.evidence.map((ref, index) => reference(job, ref, index))) : null,
+    ], "attempt-" + record.id + "-evidence") : null,
   ];
 }
 
@@ -585,26 +830,30 @@ function attemptCard(stage, job, previous) {
       node("h3", label(roles, stage.role) + " · " + value(stage.executor)),
       badge(label(statuses, stage.status), stage.status === "active" ? "active" : stage.status === "failed" ? "failed" : ""),
     ], { class: "title-row" }),
-    fields([...identityFields(stage), ["Intento", stage.id], ["Inicio", when(stage.started_at)],
-      ["Fin", when(stage.finished_at)], ["SHA de entrada", sha(stage.input_sha)],
-      ["SHA candidato", sha(stage.candidate_sha)], ["Plazo asignado (s)", stage.configured_timeout_seconds],
-      ...(stage.error_type === "CommandTimeout" ? [["Plazo agotado (s)", stage.timeout_seconds]] : []),
-      ["CI de origen", sha(stage.ci_origin?.sha)], ["CI resultante", sha(stage.ci_result?.sha)]]),
-    stage.ub_mode ? fields([["Revisión de ub-mode", stage.ub_mode.identity?.commit],
-      ["Entrega de ub-mode", stage.ub_mode.delivery?.status],
-      ["Transporte de ub-mode", stage.ub_mode.delivery?.transport],
-      ["Activación declarada de ub-mode", stage.role === "build" ? stage.ub_mode.declared : null]]) : null,
-    attemptChanges(stage, previous),
-    ["checks", "publish"].includes(stage.role) ? fields([["Comandos registrados",
-      (stage.operations?.length ? stage.operations : stage.executables)?.join(", ")]]) : null,
-    stage.role === "checks" ? checkReport(stage.result) : null,
-    stage.result?.question ? fields([["Pregunta", stage.result.question]]) : null,
-    stage.result?.verdict ? fields([["Veredicto", stage.result.verdict]]) : null,
+    node("p", [stage.started_at ? timeLabel(stage.started_at) : "Sin fecha registrada",
+      stage.finished_at ? [" → ", timeLabel(stage.finished_at)] : null], { class: "meta" }),
     explanation(stage, job),
-    node("h3", "Uso comunicado"),
-    measurements.length ? textList(measurements.map(item =>
-      [value(item.name), value(item.value) + " " + value(item.unit), item.kind, item.source].filter(Boolean).join(" · ")))
-      : node("p", label(availability, stage.usage?.availability)),
+    stage.result?.question ? node("p", stage.result.question, { class: "card-callout" }) : null,
+    stage.result?.verdict ? node("p", label(statuses, stage.result.verdict), { class: "meta" }) : null,
+    disclosure("Datos técnicos del intento", [
+      fields([...identityFields(stage), ["Intento", stage.id], ["Inicio", when(stage.started_at)],
+        ["Fin", when(stage.finished_at)], ["SHA de entrada", sha(stage.input_sha)],
+        ["SHA candidato", sha(stage.candidate_sha)], ["Plazo asignado (s)", stage.configured_timeout_seconds],
+        ...(stage.error_type === "CommandTimeout" ? [["Plazo agotado (s)", stage.timeout_seconds]] : []),
+        ["CI de origen", sha(stage.ci_origin?.sha)], ["CI resultante", sha(stage.ci_result?.sha)]]),
+      stage.ub_mode ? fields([["Revisión de ub-mode", stage.ub_mode.identity?.commit],
+        ["Entrega de ub-mode", stage.ub_mode.delivery?.status],
+        ["Transporte de ub-mode", stage.ub_mode.delivery?.transport],
+        ["Activación declarada de ub-mode", stage.role === "build" ? stage.ub_mode.declared : null]]) : null,
+      attemptChanges(stage, previous),
+      ["checks", "publish"].includes(stage.role) ? fields([["Comandos registrados",
+        (stage.operations?.length ? stage.operations : stage.executables)?.join(", ")]]) : null,
+      stage.role === "checks" ? checkReport(stage.result) : null,
+      node("h3", "Uso comunicado"),
+      measurements.length ? textList(measurements.map(item =>
+        [value(item.name), value(item.value) + " " + value(item.unit), item.kind, item.source].filter(Boolean).join(" · ")))
+        : node("p", label(availability, stage.usage?.availability)),
+    ], "attempt-" + stage.id + "-technical"),
   ], { class: "attempt", id: "attempt-" + stage.id });
 }
 
@@ -617,7 +866,7 @@ function interventionPanel(job, failed) {
   const compatible = context?.compatible_build_copies;
   const timeout = context?.build_timeout || (failed?.error_type === "CommandTimeout"
     ? { stage: failed.role, seconds: failed.timeout_seconds } : null);
-  return section("Intervención · " + interventionType(job), [
+  const panel = section("Intervención · " + interventionType(job), [
     fields([["Causa", entry.reason], ["Candidato", sha(job.candidate_sha)],
       ["Etapa registrada para la reanudación", label(roles, entry.retry_stage)],
       ...(entry.head_conflict ? [["Head esperado", sha(entry.head_conflict.expected)],
@@ -648,6 +897,8 @@ function interventionPanel(job, failed) {
         : compatible > 0 ? "Disponible (" + compatible + ")" : "Sin copias compatibles"],
     ]) : null,
     node("div", [
+      entry.head_conflict?.expected && entry.head_conflict?.observed ? github("Comparar head anterior y observado", "https://github.com/" + job.slug
+        + "/compare/" + entry.head_conflict.expected + "..." + entry.head_conflict.observed) : null,
       github("Comparar base y candidato", job.published_sha && job.published_sha === job.candidate_sha
         && "https://github.com/" + job.slug + "/compare/" + job.base_sha + "..." + job.candidate_sha),
       github("Revisar archivos del PR", job.pr?.url && job.pr.url + "/files"),
@@ -656,6 +907,9 @@ function interventionPanel(job, failed) {
     ], { class: "links" }),
     actionPanel(job),
   ], "panel");
+  panel.id = "intervention";
+  panel.tabIndex = -1;
+  return panel;
 }
 
 function authForm() {
@@ -745,7 +999,9 @@ function decisionForm(job, offers) {
     controls.push(optionControl("sha", "Commit de resolución conservado",
       offer.commits.map(commit => [commit, commit]), offer.commits[0]));
   }
-  if (offer.kind === "accept_head") controls.push(fields([["Head observado", sha(offer.head)]]));
+  if (offer.kind === "accept_head") controls.push(
+    node("p", "El trabajo continuará con este commit y volverá a consultar el CI. Los resultados del commit anterior seguirán en el historial."),
+    fields([["Head observado", sha(offer.head)]]));
   if (offer.kind === "record_manual_merge") {
     controls.push(fields([["PR", offer.binding.pr], ["Base", sha(offer.binding.base)],
       ["Head", sha(offer.binding.head)], ["Alcance", offer.binding.scope], ["Política", offer.binding.policy]]));
@@ -767,7 +1023,7 @@ function decisionForm(job, offers) {
     node("label", [confirm, offer.kind === "allow_paths"
       ? "Confirmo la autorización de todos los archivos enumerados"
       : "He revisado el contexto y confirmo la decisión"], { class: "confirm" }),
-    node("button", "Enviar decisión", { type: "submit" }),
+    node("button", label(decisionNames, offer.kind), { type: "submit", class: "primary-action" }),
   ], sending || submission || !coherent ? { disabled: "" } : {})], { class: "decision-form" });
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -796,6 +1052,7 @@ function decisionForm(job, offers) {
 
 function actionPanel(job) {
   if (!job.actions_enabled) return node("p", "Acciones deshabilitadas en este servicio.", { class: "meta" });
+  if (readStale) return node("p", "Actualiza los datos antes de enviar una decisión.", { class: "meta" });
   const available = canUseActions(job);
   const offers = actionContext?.actions || [];
   const retry = node("button", "Reintentar el mismo envío", { type: "button", name: "retry" });
@@ -815,7 +1072,7 @@ function actionPanel(job) {
 
 async function sendDecision() {
   const job = currentData?.job;
-  if (!submission || sending || !canUseActions(job)) return;
+  if (!submission || sending || readStale || !canUseActions(job)) return;
   sending = true;
   actionNotice = "Enviando decisión…";
   actionError = false;
@@ -937,21 +1194,26 @@ function pullEvent(event) {
 }
 
 function timeline(events) {
-  // Sort across independent streams. Stable sorting preserves source order on ties.
-  const latest = [...events].sort((left, right) => (Number(dateValue(right.at)) || 0) - (Number(dateValue(left.at)) || 0));
+  // Event IDs break timestamp ties deterministically within each stream.
+  const latest = [...events].sort((left, right) => (Number(dateValue(right.at)) || 0) - (Number(dateValue(left.at)) || 0)
+    || String(right.key).localeCompare(String(left.key), "en", { numeric: true }));
+  const rows = items => node("ol", items.map(event => node("li",
+    disclosure(when(event.at) + " · " + event.title, event.content, event.key))), { class: "timeline" });
   return node("section", [
     node("h2", "Cronología"),
-    nonempty(latest.length ? [node("ol", latest.map(event => node("li",
-      disclosure(when(event.at) + " · " + event.title, event.content, event.key))), { class: "timeline" })] : [],
+    nonempty(latest.length ? [rows(latest.slice(0, 5)), latest.length > 5
+      ? disclosure("Ver " + (latest.length - 5) + (latest.length === 6 ? " evento anterior" : " eventos anteriores"),
+        rows(latest.slice(5)), "timeline-older") : null] : [],
       "Todavía no hay eventos registrados."),
-  ], { class: "section", id: "timeline" });
+  ], { class: "section", id: "timeline", tabindex: "-1" });
 }
 
 function repairPanel(job) {
   const repair = job.repair;
   if (!repair && !job.ci_poll_error && !job.ci) return null;
   return section(repair ? "Reparación de CI" : "CI registrado por el controlador", [
-    fields([["Estado de CI", job.ci?.state], ["Decisión de reparación", repair?.decision],
+    fields([["Estado registrado de CI", job.ci?.state], ["SHA del registro de CI", sha(job.ci?.sha)],
+      ["Decisión de reparación", repair?.decision],
       ["SHA que produjo el fallo", sha(repair?.sha)], ["Candidato en verificación", sha(job.candidate_sha)],
       ["Etapa de destino o en curso", label(roles, job.intervention.retry_stage || job.stage)],
       ["Agente o ejecutor activo", job.active_attempt?.executor],
@@ -963,6 +1225,146 @@ function repairPanel(job) {
     job.ci?.checks?.length ? disclosure("Resultados observados por el controlador",
       node("ul", job.ci.checks.map(check => checkRow(check, job.ci.sha, null)), { class: "rows" })) : null,
   ], "panel");
+}
+
+function returnLink() {
+  const view = selected || (pullID ? "pulls" : "");
+  const title = { pulls: "Volver a PR y CI", intervention: "Volver a intervenciones" }[view]
+    || (layout === "list" ? "Volver al listado" : "Volver al tablero");
+  return node("a", title, { class: "back", href: route({ view }) });
+}
+
+function foldedPanel(title, children, id, disclosureID = id + "-content") {
+  const panel = section(title, disclosure("Ver detalles", children, disclosureID), "panel folded-panel");
+  panel.id = id;
+  panel.tabIndex = -1;
+  return panel;
+}
+
+function nextAction(job) {
+  if (job.intervention.pending && job.intervention.head_conflict) {
+    return "La rama del PR ha cambiado. Revisa y acepta el commit observado para que el trabajo pueda continuar.";
+  }
+  if (job.intervention.pending) return job.intervention.reason || "Revisa el contexto y elige una acción para continuar.";
+  if (job.state === "retry_wait") return "El controlador reintentará la etapa en la fecha programada.";
+  if (job.state === "queued") return "El trabajo está esperando una plaza para empezar.";
+  if (job.state === "pr_open") return "El PR está abierto. Consulta el CI y la revisión de integración antes de integrarlo.";
+  if (job.state === "merged") return "El PR se ha integrado. Puedes consultar sus comprobaciones y el historial.";
+  if (["closed", "cancelled"].includes(job.state)) return "Este trabajo ha terminado sin integración. Su evidencia sigue disponible.";
+  return "La fábrica está trabajando. La actividad y los resultados se actualizan automáticamente.";
+}
+
+function jobOverview(job, ci, latest) {
+  let intervention = null;
+  if (job.intervention.pending && job.actions_enabled) {
+    const pending = actionContext?.pending || receipt?.status === "accepted";
+    const button = node("button", pending ? "Ver decisión pendiente" : interventionLabel(job), {
+      type: "button", class: "primary-action", name: "review-intervention",
+    });
+    button.addEventListener("click", () => {
+      document.getElementById("tab-intervention").click();
+      const field = document.querySelector('#operator-actions textarea, #operator-actions input[name="token"]');
+      (field || document.getElementById("tab-intervention")).focus({ preventScroll: true });
+    });
+    intervention = node("div", [
+      node("p", pending ? "Hay una decisión pendiente de aplicación." : "Este trabajo necesita una decisión para continuar."), button,
+    ], { class: "intervention-prompt" });
+  }
+  const panel = section("Situación actual", [
+    node("p", nextAction(job), { class: "next-action" }),
+    intervention,
+    node("div", [
+      section("Estado del trabajo", [badge(label(states, job.state), jobTone(job)),
+        job.stage ? node("p", label(roles, job.stage), { class: "meta" }) : null], "summary-card"),
+      section("Verificación local", node("p", jobCheckSummary(job)), "summary-card"),
+      section("PR y CI", ci ? badge(...ciStatus(ci.pull, job))
+        : node("p", job.pr ? "Sin observación de CI disponible" : "Sin PR vinculado"), "summary-card"),
+    ], { class: "summary-grid" }),
+    fields([
+      ...(job.active_attempt?.provider ? [["Proveedor activo", job.active_attempt.provider]] : []),
+      ...(job.updated_at ? [["Última actividad", timeLabel(job.updated_at)]] : []),
+      ...(job.recovery?.next_at ? [["Próximo intento", timeLabel(job.recovery.next_at)]] : []),
+      ...(latest ? [["Última etapa registrada", label(roles, latest.role)]] : []),
+      ["Rondas", (job.limits?.rounds ?? 0) + " de " + value(job.limits?.build_limit, "límite sin registrar")],
+    ]),
+  ], "panel overview");
+  panel.id = "overview";
+  panel.tabIndex = -1;
+  return panel;
+}
+
+function verificationPanel(job, ci) {
+  const panel = section("Comprobaciones", [
+    section("Última comprobación local", [node("p", jobCheckSummary(job)),
+      job.checks ? disclosure("Ver resultados locales", checkReport(job.checks), "local-check-details") : null], "verification-block"),
+    ci ? section("CI del PR", [
+      badge(...ciStatus(ci.pull, job)),
+      node("p", ["Último sondeo · ", timeLabel(ci.pull.observed_at)], { class: "meta" }),
+      disclosure("CI e historial de SHAs", ciHistory(ci, job), "ci-details"),
+    ], "verification-block") : null,
+  ], "panel verification-panel");
+  panel.id = "verification";
+  panel.tabIndex = -1;
+  return panel;
+}
+
+function detailTabs(items, title) {
+  const root = node("div", null, { class: "detail-tabs" });
+  const buttons = items.map(item => {
+    const button = node("button", item.title, {
+      type: "button", role: "tab", id: "tab-" + item.key, name: "tab-" + item.key,
+      "aria-controls": "tab-panel-" + item.key, "data-tab": item.key,
+      "aria-selected": "false", tabindex: "-1",
+    });
+    button.addEventListener("click", () => {
+      if (location.hash !== "#" + item.key) history.pushState(null, "", "#" + item.key);
+      selectDetailTab(root, item.key);
+      openDetailTarget(root.querySelector("#" + item.key));
+    });
+    button.addEventListener("keydown", event => {
+      const index = buttons.indexOf(button);
+      const next = { ArrowRight: (index + 1) % buttons.length,
+        ArrowLeft: (index + buttons.length - 1) % buttons.length,
+        Home: 0, End: buttons.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      buttons[next].click();
+      buttons[next].focus({ preventScroll: true });
+    });
+    return button;
+  });
+  root.append(node("div", buttons, { role: "tablist", class: "detail-nav", "aria-label": title }),
+    ...items.map(item => node("div", item.children, {
+      id: "tab-panel-" + item.key, role: "tabpanel", "aria-labelledby": "tab-" + item.key,
+      class: "detail-tab-panel", "data-tab": item.key, tabindex: "0",
+    })));
+  selectDetailTab(root, tabForHash(root));
+  return root;
+}
+
+function tabForHash(root) {
+  const key = /^#[\w-]+$/.test(location.hash) ? location.hash.slice(1) : "";
+  const direct = [...root.querySelectorAll('[role="tab"]')].find(button => button.dataset.tab === key);
+  const target = key ? [...root.querySelectorAll("[id]")].find(item => item.id === key) : null;
+  return direct?.dataset.tab || target?.closest('[role="tabpanel"]')?.dataset.tab
+    || root.querySelector('[role="tab"]').dataset.tab;
+}
+
+function selectDetailTab(root, key) {
+  for (const button of root.querySelectorAll('[role="tab"]')) {
+    const selected = button.dataset.tab === key;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+  for (const panel of root.querySelectorAll('[role="tabpanel"]')) panel.hidden = panel.dataset.tab !== key;
+}
+
+function openDetailTarget(target) {
+  if (!target) return;
+  for (let parent = target; parent && parent !== main; parent = parent.parentElement) {
+    if (parent.matches("details")) parent.open = true;
+  }
+  if (target.matches(".folded-panel")) target.querySelector("details").open = true;
 }
 
 function jobPage({ job, attempts, events, ci }) {
@@ -980,35 +1382,13 @@ function jobPage({ job, attempts, events, ci }) {
   const active = recent.find(record => record.id === job.active_attempt?.id);
   const jobEvents = events.map(event => jobEvent(event, allAttempts));
   const ciEvents = (ci?.events || []).map(pullEvent);
-  return [
-    node("a", "Volver al listado", { class: "back", href: route() }),
-    node("p", job.slug + " · Issue #" + job.number, { class: "meta" }),
-    node("div", [node("h1", value(job.title, "Trabajo #" + job.number)),
-      badge(label(states, job.state), categories[job.state])], { class: "title-row" }),
-    node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number + " en GitHub", job.pr?.url),
-      ci ? anchor("Detalle del PR observado", route({ view: "pulls", pull: job.repo_id + "/" + job.pr.number })) : null],
-    { class: "links" }),
-    section("Estado del trabajo", fields([
+  const technical = foldedPanel("Datos técnicos del trabajo", fields([
       ["Etapa actual", label(roles, job.stage)], ["Intento activo", job.active_attempt?.id],
       ["Último intento", job.last_attempt_id], ["Motivo registrado", job.reason], ["Proveedores", [...providers].join(", ")],
       ["SHA base", sha(job.base_sha)], ["SHA candidato", sha(job.candidate_sha)], ["SHA publicado", sha(job.published_sha)],
       ["Rondas consumidas", job.limits?.rounds], ["Límite de rondas", job.limits?.build_limit],
-    ]), "panel"),
-    receipt ? section("Recibo de la decisión", node("div", [
-      node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
-        : label(decisionResults, receipt.status), { role: "status" }),
-      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Origen", decisionOrigin(receipt.origin)],
-        ["Decisión", label(decisionNames, receipt.kind)],
-        ["Aceptada", when(receipt.accepted_at)],
-        ...(receipt.applied_at ? [["Aplicada por el controlador", when(receipt.applied_at)],
-          ["Estado reanudado", label(states, receipt.state)]] : []),
-        ...(receipt.rejected_at ? [["Rechazada el", when(receipt.rejected_at)],
-          ["Motivo del rechazo", receipt.error?.message]] : []),
-        ["Estado previsto", receipt.status === "accepted" ? label(states, receipt.resume_state) : null],
-        ["Estado observado", label(states, job.state)]]),
-    ]), "panel") : null,
-    interventionPanel(job, allAttempts.get(job.intervention.failed_attempt || job.last_attempt_id)),
-    section("Recuperaciones automáticas", [
+    ]), "technical");
+  const recoverySection = job.recovery?.used || job.state === "retry_wait" ? foldedPanel("Recuperaciones automáticas", [
       fields([["Presupuesto utilizado", job.recovery?.used], ["Límite autorizado", job.recovery?.limit],
         ["Construcciones de recuperación", job.recovery?.builds],
         ["Próxima etapa automática", label(roles, job.recovery?.stage)],
@@ -1018,11 +1398,8 @@ function jobPage({ job, attempts, events, ci }) {
         fields([["Fecha", when(item.at)], ["Motivo", item.reason], ["Candidato", sha(item.candidate)],
           ["Base", sha(item.base)]]), item.paths.length ? textList(item.paths) : null,
       ]))) : null,
-    ], "panel"),
-    !job.intervention.pending && submission ? section("Envío de decisión", actionPanel(job), "panel") : null,
-    active ? section("Etapa activa", attemptCard(active, job, previousFor(active))) : null,
-    repairPanel(job),
-    job.merge_evaluation || job.merge_intervention || job.merge_result ? section("Integración del PR", [
+    ], "recoveries") : null;
+  const integrationSection = job.merge_evaluation || job.merge_intervention || job.merge_result ? foldedPanel("Integración del PR", [
       fields([["Base evaluada", sha(job.merge_evaluation?.binding?.base)],
         ["Head evaluado", sha(job.merge_evaluation?.binding?.head)],
         ["Revisor", job.merge_evaluation?.reviewer?.provider],
@@ -1040,28 +1417,77 @@ function jobPage({ job, attempts, events, ci }) {
           ref + " · " + check.name + " · " + check.conclusion)),
         textList(job.merge_evaluation.result.missing_tests),
       ]) : null,
-    ], "panel") : null,
-    ci ? section("CI e historial de SHAs", ciHistory(ci, job)) : null,
-    job.checks ? section("Última comprobación local", checkReport(job.checks), "panel") : null,
-    timeline([...jobEvents, ...ciEvents]),
-    section("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
-      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados.")),
-  ];
+    ], "integration") : null;
+  const interventionItems = [
+    receipt ? section("Recibo de la decisión", node("div", [
+      node("p", receipt.status === "accepted" ? "Aceptada · pendiente de aplicación"
+        : label(decisionResults, receipt.status), { role: "status" }),
+      fields([["Recibo", receipt.id], ["Operador", receipt.operator], ["Origen", decisionOrigin(receipt.origin)],
+        ["Decisión", label(decisionNames, receipt.kind)],
+        ["Aceptada", when(receipt.accepted_at)],
+        ...(receipt.applied_at ? [["Aplicada por el controlador", when(receipt.applied_at)],
+          ["Estado reanudado", label(states, receipt.state)]] : []),
+        ...(receipt.rejected_at ? [["Rechazada el", when(receipt.rejected_at)],
+          ["Motivo del rechazo", receipt.error?.message]] : []),
+        ["Estado previsto", receipt.status === "accepted" ? label(states, receipt.resume_state) : null],
+        ["Estado observado", label(states, job.state)]]),
+    ]), "panel") : null,
+    interventionPanel(job, allAttempts.get(job.intervention.failed_attempt || job.last_attempt_id)),
+    !job.intervention.pending && submission ? section("Envío de decisión", actionPanel(job), "panel") : null,
+  ].filter(Boolean);
+  return [node("div", [
+    returnLink(),
+    node("p", job.slug + " · Issue #" + job.number, { class: "meta" }),
+    node("div", [node("h1", value(job.title, "Trabajo #" + job.number)),
+      badge(label(states, job.state), jobTone(job))], { class: "title-row" }),
+    node("div", [github("Issue en GitHub", job.issue?.url), github("PR #" + job.pr?.number + " en GitHub", job.pr?.url),
+      ci ? anchor("Detalle del PR observado", route({ pull: job.repo_id + "/" + job.pr.number })) : null],
+    { class: "links" }),
+
+    detailTabs([
+      { key: "overview", title: "Resumen", children: [
+        jobOverview(job, ci, recent[0]),
+        active ? section("Etapa activa", attemptCard(active, job, previousFor(active))) : null,
+        recoverySection, integrationSection,
+      ] },
+      ...(interventionItems.length ? [{ key: "intervention", title: "Intervención", children: interventionItems }] : []),
+      { key: "verification", title: "Comprobaciones", children: [
+        job.repair || job.ci_poll_error ? repairPanel(job) : null, verificationPanel(job, ci),
+      ] },
+      { key: "activity", title: "Intentos", children: foldedPanel("Historial de intentos", nonempty(recent.filter(stage => stage !== active).map(stage =>
+      attemptCard(stage, job, previousFor(stage))), "Aún no hay intentos anteriores registrados."), "activity", "attempt-history") },
+      { key: "timeline", title: "Cronología", children: timeline([...jobEvents, ...ciEvents]) },
+      { key: "technical", title: "Datos técnicos", children: technical },
+    ], "Secciones del trabajo"),
+  ], { class: "job-detail" })];
 }
 
 function pullPage(data) {
   const { pull, events } = data;
-  return [
-    node("a", "Volver a PR y CI", { class: "back", href: route({ view: "pulls" }) }),
-    node("h1", pull.slug + " · PR #" + pull.number),
+  const status = section("Estado de CI", [
+    badge(...ciStatus(pull, data.job)),
+    node("p", ["Último sondeo · ", timeLabel(pull.observed_at)], { class: "meta" }),
+    fields([["Rama base", pull.base?.ref], ["Rama del PR", pull.head?.ref]]),
+    errorList({ ...pull.source_observation?.errors, ...pull.errors, ...pull.ci?.errors }),
+  ], "panel overview");
+  status.id = "overview";
+  status.tabIndex = -1;
+  return [node("div", [
+    returnLink(),
+    node("p", pull.slug, { class: "meta" }),
+    node("h1", "PR #" + pull.number),
     node("div", [
       github("PR en GitHub", pull.url),
       pull.job?.number ? anchor("Trabajo #" + pull.job.number,
         route({ job: pull.repo_id + "/" + pull.job.number })) : null,
     ], { class: "links" }),
-    section("Estado de CI", ciHistory(data, data.job)),
-    timeline(events.map(pullEvent)),
-  ];
+    detailTabs([
+      { key: "overview", title: "Resumen", children: status },
+      { key: "pr-verification", title: "Checks y política", children:
+        foldedPanel("Comprobaciones y política del PR", ciHistory(data, data.job), "pr-verification") },
+      { key: "timeline", title: "Cronología", children: timeline(events.map(pullEvent)) },
+    ], "Secciones del PR"),
+  ], { class: "job-detail" })];
 }
 
 function render(data) {
@@ -1075,49 +1501,88 @@ let lastView = null;
 let currentData = null;
 let pending = false;
 let started = false;
+let readStale = false;
+let lastReadAt = null;
 let refreshAgain = false;
 
 function focusKey(item) {
+  if (item.id && item.matches('[tabindex="-1"]')) return "#" + item.id;
   if (item.matches("a")) return "link:" + item.getAttribute("href");
   if (item.matches("select, input, textarea, button") && item.name) return item.tagName + ":" + item.name;
   if (item.matches("summary")) return "summary:" + item.parentElement.id + ":" + item.textContent;
   return item.tagName;
 }
 
-const focusable = "a[href], button, select, summary, input, textarea";
+const focusable = 'a[href], button, select, summary, input, textarea, [tabindex="-1"]';
+
+function revealTarget() {
+  const root = main.querySelector(".detail-tabs");
+  if (!root) return;
+  const key = tabForHash(root);
+  selectDetailTab(root, key);
+  const target = /^#[\w-]+$/.test(location.hash) ? document.getElementById(location.hash.slice(1)) : null;
+  openDetailTarget(target);
+  const direct = [...root.querySelectorAll('[role="tab"]')].find(button => button.dataset.tab === location.hash.slice(1));
+  if (direct || (!location.hash && lastView !== null)) {
+    root.querySelector('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
+  } else if (target) {
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
+  }
+}
+window.addEventListener("hashchange", revealTarget);
+window.addEventListener("popstate", revealTarget);
+main.addEventListener("click", event => {
+  const link = event.target.closest('a[href^="#"]');
+  if (!link || !main.querySelector(".detail-tabs")) return;
+  event.preventDefault();
+  if (link.hash !== location.hash) history.pushState(null, "", link.hash);
+  revealTarget();
+});
 
 function paint() {
   if (currentData) replaceView(currentData);
 }
 
 function replaceView(data) {
-  const snapshot = JSON.stringify([data, actionContext, actionNotice, actionError, sending,
-    Boolean(submission), Boolean(credential), draft.kind, draft.options.role, receipt]);
+  const pulls = data.pulls || [data.pull || data.ci?.pull].filter(Boolean);
+  const snapshot = JSON.stringify([data, actionContext, actionNotice, actionError, sending, readStale,
+    Boolean(submission), Boolean(credential), draft.kind, draft.options.role, receipt, [...columnLimits], pulls.map(ciObservation)]);
   if (snapshot === lastView) return;
   const focused = document.activeElement;
   const key = main.contains(focused) && focused.matches(focusable) ? focusKey(focused) : null;
   const token = main.querySelector('input[name="token"]')?.value;
-  const selection = key && focused.matches("textarea") ? [focused.selectionStart, focused.selectionEnd] : null;
+  const selection = key && focused.matches("textarea, input[type=search]")
+    ? [focused.selectionStart, focused.selectionEnd] : null;
   const focusGroup = key && focused.closest("[id]")?.id;
-  const selections = new Map([...main.querySelectorAll(".filters select")].map(input => [input.name, input.value]));
-  const disclosures = new Set([...main.querySelectorAll("details[open][id]")].map(item => item.id));
+  const selections = new Map([...main.querySelectorAll(".filters select, .filters input")]
+    .map(input => [input.name, input.value]));
+  const columnScrolls = new Map([...main.querySelectorAll(".board .card-stack[id]")]
+    .map(list => [list.id, list.scrollTop]));
+  const disclosures = new Map([...main.querySelectorAll("details[id]")].map(item => [item.id, item.open]));
   main.replaceChildren(...render(data).flat(Infinity).filter(item => item != null));
-  for (const item of main.querySelectorAll("details[id]")) item.open = disclosures.has(item.id);
-  for (const input of main.querySelectorAll(".filters select")) {
+  for (const item of main.querySelectorAll("details[id]")) {
+    if (disclosures.has(item.id)) item.open = disclosures.get(item.id);
+  }
+  for (const list of main.querySelectorAll(".board .card-stack[id]")) {
+    list.scrollTop = columnScrolls.get(list.id) || 0;
+  }
+  for (const input of main.querySelectorAll(".filters select, .filters input")) {
     const previous = selections.get(input.name);
-    if ([...input.options].some(option => option.value === previous)) input.value = previous;
+    if (previous !== undefined && (!input.options || [...input.options].some(option => option.value === previous))) {
+      input.value = previous;
+    }
   }
   const tokenInput = main.querySelector('input[name="token"]');
   if (token && tokenInput) tokenInput.value = token;
   if (key) {
     const group = document.getElementById(focusGroup) || main;
-    const replacement = [...group.querySelectorAll(focusable)].find(item => focusKey(item) === key);
+    const replacement = [group, ...group.querySelectorAll(focusable)].find(item => focusKey(item) === key);
     (replacement || main).focus({ preventScroll: true });
     if (replacement && selection) replacement.setSelectionRange(...selection);
   }
-  if (lastView === null && /^#[\w-]+$/.test(location.hash)) {
-    document.getElementById(location.hash.slice(1))?.scrollIntoView();
-  }
+  if (lastView === null) revealTarget();
   lastView = snapshot;
 }
 
@@ -1144,16 +1609,28 @@ async function refresh(manual = false) {
         && (receipt?.id !== pendingReceipt.id || receipt.status === "accepted")) {
       receipt = pendingReceipt;
     }
+    readStale = false;
+    replaceView(data);
     currentData = data;
-    paint();
-    freshness.textContent = "Última actualización · " + dateFormatter.format(new Date());
+    lastReadAt = new Date();
+    freshness.textContent = "Última actualización · " + dateFormatter.format(lastReadAt);
+    freshness.removeAttribute("data-stale");
     notice.textContent = "";
     notice.classList.remove("error");
   } catch (error) {
     controller.abort();
     notice.textContent = error.status === 404 && detail ? "El trabajo o PR ya no está disponible."
       : "No se pudo leer el servicio de observación. Usa Actualizar para volver a intentarlo.";
-    if (lastView !== null) notice.textContent += " Se conserva la última lectura.";
+    if (error.cause) notice.textContent += " Faltan páginas de la lectura.";
+    if (lastReadAt) {
+      readStale = true;
+      freshness.textContent = "Datos desactualizados · última lectura " + dateFormatter.format(lastReadAt);
+      freshness.setAttribute("data-stale", "");
+      notice.textContent += " Se conserva la última lectura.";
+      paint();
+    } else {
+      freshness.textContent = "Lectura no disponible";
+    }
     notice.classList.add("error");
   } finally {
     clearTimeout(timeout);

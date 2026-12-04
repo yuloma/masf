@@ -39,7 +39,7 @@ En Docker, prepara las variables y el array Bash `control` de la guía, incluida
 "${control[@]}" logs --tail 40 controller
 ```
 
-Una vez preparada la instalación Compose, también puedes usar `make start`, `make status` y `make logs` desde el checkout. Para las actualizaciones posteriores desde la rama principal, usa `make update` con la cola en reposo. Las recetas reutilizan el wrapper `control` existente o las variables de despliegue. [Operación con Make](docs/operacion.md).
+Una vez preparada la instalación Compose, también puedes usar `make start`, `make status` y `make logs` desde el checkout. Para las actualizaciones posteriores desde la rama principal, usa `make update` con la cola en reposo. Las recetas reutilizan el wrapper `control` existente o las variables de despliegue. La actualización recrea también el observador activo mediante el wrapper `observe` vecino o `MASF_OBSERVER_CONTROL`, y comprueba la imagen de ambos servicios. [Operación con Make](docs/operacion.md).
 
 ## 4. Acredita la instalación con una issue real
 

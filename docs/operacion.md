@@ -6,6 +6,8 @@ Desde un checkout de MASF, `make` o `make help` muestra las recetas disponibles 
 
 Si existe `~/.local/share/masf-pilot/control`, las recetas lo reutilizan, incluidos sus manifiestos, credenciales y overrides. `MASF_ROOT` permite cambiar ese directorio; `MASF_CONTROL` selecciona explícitamente otro ejecutable compatible con `docker compose`. Es una ruta a un ejecutable, sin argumentos añadidos.
 
+Para actualizar la web, `update` reutiliza también `$MASF_ROOT/observe` si existe. `MASF_OBSERVER_CONTROL` permite seleccionar otro wrapper del observador, con el mismo contrato. Si no hay wrapper del observador, busca el servicio `observer` en el proyecto del controlador. Solo recrea un observador que ya esté en marcha; una instalación sin web o con el observador detenido conserva esa situación. Los wrappers deben usar el mismo Engine local y la imagen del controlador que se construye.
+
 ```bash
 make start
 make ps
@@ -58,12 +60,16 @@ Para actualizar, usa el checkout de operación en `main`, sin cambios locales ni
 ```bash
 make status
 make update MASF_PROVIDERS='codex cursor'
+# Si el observador usa un wrapper en otra ubicación:
+make update MASF_OBSERVER_CONTROL=/ruta/privada/observe
 make logs
 ```
 
 `update` obtiene la rama `main` de `origin`, comprueba que el HEAD local sea su antecesor y aplica únicamente un avance rápido. Rechaza ramas de desarrollo, HEAD separado, cambios locales —también archivos sin seguimiento— y commits locales que no estén en la rama remota. No cambia de rama, descarta archivos ni crea commits de merge. `MASF_REMOTE` y `MASF_MAIN_BRANCH` permiten seleccionar otro remoto o el nombre de la rama principal.
 
-Después vuelve a cargar el script de la revisión descargada, construye controlador y runner, valida el registro con `doctor --offline` y recrea solo `controller`. Finalmente muestra el contenedor y los trabajos. Si falla el fetch, la construcción o la validación, devuelve un error y no llega a recrear el servicio. Tras un fallo de construcción o validación el checkout ya puede estar actualizado y pueden haberse construido imágenes; corrige la causa y repite `make update`. Si falla el arranque, consulta `make ps` y `make logs`. Los bind mounts conservan el registro, el estado y las copias de trabajo durante la actualización.
+Después vuelve a cargar el script de la revisión descargada, identifica el observador activo, construye controlador y runner y valida el registro con `doctor --offline`. Recrea `controller` y después el observador activo con sus manifiestos y overrides existentes, sin arrancar dependencias del observador. Comprueba en el Engine que ambos contenedores están en marcha y ejecutan exactamente la imagen construida; muestra el SHA instalado para cada servicio. Así la web incorpora los cambios del checkout junto al motor. Si no encuentra un observador activo en los wrappers seleccionados, lo indica explícitamente. Finalmente muestra el controlador y los trabajos.
+
+Si falla el fetch, la construcción o la validación, devuelve un error y no llega a recrear los servicios. Tras un fallo de construcción o validación el checkout ya puede estar actualizado y pueden haberse construido imágenes; corrige la causa y repite `make update`. Si falla la recreación o la comprobación de imagen del observador, devuelve un error aunque el controlador ya esté actualizado. Consulta `make ps`, `make logs` y los logs del wrapper del observador. Los bind mounts conservan el registro, el estado y las copias de trabajo durante la actualización. La receta conserva también los permisos de montaje y el modo de autenticación; los cambios de configuración que requieran otros overrides se preparan siguiendo la [guía de Docker](docker.md#montar-el-registro-para-administración-web).
 
 ## Comprobar los cambios
 
@@ -76,7 +82,7 @@ make test-engine
 
 `PYTHON=/ruta/al/venv/bin/python` selecciona el intérprete de `test` y `test-engine`; instala antes el paquete con sus dependencias en ese entorno. `test` usa GitHub y proveedores simulados, con las pruebas optativas de Engine desactivadas salvo que se activen en el entorno. `smoke` ejecuta la prueba independiente de aislamiento de PostgreSQL. `test-engine` activa las pruebas de checks y recuperación de procesos con Docker real y requiere las imágenes descritas en la [aceptación de I2](implementacion.md#i2--entregar-el-primer-pr-con-codex). Ambas recetas de Docker respetan las variables de subred de esa guía.
 
-**Criterio de aceptación.** `python3 -m unittest tests.test_makefile -v` usa remotos Git temporales y ejecutables simulados, sin modificar el servicio real. Comprueba la ayuda sin instalación, la reutilización del wrapper, las rutas de Compose, las operaciones de servicio, el avance al SHA remoto y la conservación del registro y estado. Verifica el rechazo de cambios locales, ramas equivocadas, HEAD separado, commits locales y divergencias, y que un fallo de descarga, construcción o validación impida recrear el controlador. `make smoke` acredita por separado el aislamiento con un Engine local.
+**Criterio de aceptación.** `python3 -m unittest tests.test_makefile -v` usa remotos Git temporales y ejecutables simulados, sin modificar el servicio real. Comprueba la ayuda sin instalación, la reutilización de los wrappers, las rutas de Compose, las operaciones de servicio, el avance al SHA remoto y la conservación del registro y estado. Cubre el observador en proyecto separado o compartido, el wrapper explícito y la conservación de un observador detenido. Verifica el rechazo de imágenes antiguas en ambos servicios, los errores de recreación del observador, los wrappers inválidos, los cambios locales, las ramas equivocadas, HEAD separado, commits locales y divergencias, y que un fallo de descarga, construcción o validación impida recrear el controlador. `make smoke` acredita por separado el aislamiento con un Engine local.
 
 ## Cambios en el registro privado
 

@@ -6,7 +6,7 @@ MASF_REMOTE ?= origin
 MASF_MAIN_BRANCH ?= main
 export MASF_PROVIDERS MASF_REMOTE MASF_MAIN_BRANCH
 # Export command-line overrides as well as variables inherited from the shell.
-export MASF_ROOT MASF_CONTROL MASF_CONFIG_DIR MASF_STATE_DIR MASF_JOBS_DIR
+export MASF_ROOT MASF_CONTROL MASF_OBSERVER_CONTROL MASF_CONFIG_DIR MASF_STATE_DIR MASF_JOBS_DIR
 export MASF_CONTROLLER_IMAGE MASF_PROJECT MASF_DOCKER_SOCKET MASF_DOCKER_GID
 
 .PHONY: help start stop restart ps status logs logs-follow doctor doctor-offline scan \

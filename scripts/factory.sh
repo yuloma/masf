@@ -45,6 +45,40 @@ build_runner() {
   bash "$root/examples/docker/build-runner.sh" "${providers[@]}"
 }
 
+configure_update_observer() {
+  observer_control=()
+  local wrapper=${MASF_OBSERVER_CONTROL:-$MASF_ROOT/observe} services running
+  if [[ -n ${MASF_OBSERVER_CONTROL:-} || -e $wrapper ]]; then
+    [[ -x $wrapper ]] || fail "El control del observador no es ejecutable: $wrapper"
+    observer_control=("$wrapper")
+  else
+    observer_control=("${control[@]}")
+  fi
+  services=$("${observer_control[@]}" config --services)
+  if ! [[ $'\n'$services$'\n' == *$'\nobserver\n'* ]]; then
+    [[ -z ${MASF_OBSERVER_CONTROL:-} ]] || fail "El wrapper no declara el servicio observer: $wrapper"
+    observer_control=()
+  else
+    running=$("${observer_control[@]}" ps --status running --quiet observer)
+    if [[ -z $running ]]; then
+      # Preserve installations without a running web service.
+      observer_control=()
+    fi
+  fi
+}
+
+verify_service_image() {
+  local service=$1 container actual
+  shift
+  container=$("$@" ps --status running --quiet "$service")
+  [[ -n $container ]] || fail "El servicio $service no está en marcha tras actualizar. Consulta sus logs."
+  actual=$(docker --host "unix://${MASF_DOCKER_SOCKET:-/var/run/docker.sock}" \
+    inspect --type container --format '{{.Image}}' "$container")
+  [[ $actual == "$updated_image" ]] || \
+    fail "El servicio $service no usa la imagen construida. Revisa la imagen y el Engine del wrapper."
+  printf 'Servicio %s actualizado a %s\n' "$service" "$(git rev-parse HEAD)"
+}
+
 sync_main() {
   local branch=${MASF_MAIN_BRANCH:-main} remote=${MASF_REMOTE:-origin} revision
   [[ $(git symbolic-ref --quiet --short HEAD) == "$branch" ]] || \
@@ -75,13 +109,14 @@ Uso: make <receta> [VARIABLE=valor]
   build           Construir controlador y runner (MASF_PROVIDERS='codex cursor')
   build-controller Construir solo el controlador
   build-runner    Construir solo el runner con sus CLIs locales
-  update          Traer origin/main, construir, validar y recrear la instalación
+  update          Traer origin/main y actualizar controlador y observador activo
   test            Ejecutar la suite local con proveedores y GitHub simulados
   test-engine     Ejecutar checks y recuperación con Docker real
   smoke           Comprobar el aislamiento de PostgreSQL con Docker real
   check           Validar el diff y la sintaxis del script
 
 Se reutiliza MASF_CONTROL o, si existe, ~/.local/share/masf-pilot/control.
+Para la web se reutiliza MASF_OBSERVER_CONTROL o el wrapper vecino observe.
 Sin wrapper se usan los manifiestos del checkout y las variables MASF_*.
 Ejecuta update y restart con la cola en reposo. Consulta docs/operacion.md.
 HELP
@@ -108,10 +143,21 @@ HELP
       doctor-offline) "${control[@]}" run --rm --no-deps controller doctor --offline ;;
       scan) "${control[@]}" run --rm --no-deps controller scan --dry-run ;;
       install-update)
+        configure_update_observer
         build_controller
         build_runner
+        updated_image=$(docker --host "unix://${MASF_DOCKER_SOCKET:-/var/run/docker.sock}" \
+          image inspect --format '{{.Id}}' "${MASF_CONTROLLER_IMAGE:-masf-controller:pilot}")
+        [[ -n $updated_image ]] || fail "No se pudo identificar la imagen construida."
         "${control[@]}" run --rm --no-deps controller doctor --offline
         "${control[@]}" up -d --force-recreate controller
+        verify_service_image controller "${control[@]}"
+        if ((${#observer_control[@]})); then
+          "${observer_control[@]}" up -d --no-deps --force-recreate observer
+          verify_service_image observer "${observer_control[@]}"
+        else
+          printf '%s\n' 'Sin observador activo en los wrappers seleccionados; no se recrea la web.'
+        fi
         "${control[@]}" ps controller
         "${control[@]}" exec -T controller masf --config /etc/masf/pilot.toml status
         ;;

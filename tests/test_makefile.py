@@ -73,6 +73,15 @@ class FactoryRecipes(unittest.TestCase):
             "failure = os.getenv('MASF_TEST_FAIL')\n"
             "if failure and failure in ' '.join(sys.argv[1:]):\n"
             "    sys.exit(42)\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['config', '--services']:\n"
+            "    print('observer' if Path(sys.argv[0]).name != 'control' else os.getenv('MASF_TEST_SERVICES', 'controller'))\n"
+            "elif args[:4] == ['ps', '--status', 'running', '--quiet']:\n"
+            "    if args[-1] != 'observer' or not os.getenv('MASF_TEST_OBSERVER_STOPPED'):\n"
+            "        print(args[-1] + '-container')\n"
+            "elif 'inspect' in args:\n"
+            "    stale = '--type' in args and args[-1] == os.getenv('MASF_TEST_STALE_SERVICE', '') + '-container'\n"
+            "    print('sha256:old' if stale else 'sha256:updated')\n"
         )
         path.chmod(0o755)
 
@@ -160,17 +169,73 @@ class FactoryRecipes(unittest.TestCase):
         self.make("update", "MASF_DOCKER_SOCKET=/test/socket")
         self.assertEqual(self.git("rev-parse", "HEAD"), revision)
         commands = self.commands()
-        self.assertIn("MASF_REVISION=" + revision, commands[0]["args"])
-        self.assertEqual([c["command"] for c in commands], ["docker"] * 3 + ["control"] * 4)
-        self.assertTrue(all(c["args"][:2] == ["--host", "unix:///test/socket"] for c in commands[:3]))
-        self.assertIn("controller", commands[0]["args"])
-        self.assertIn("runtime", commands[1]["args"])
-        self.assertIn("masf-runner:pilot", commands[2]["args"])
-        self.assertEqual(commands[3]["args"][-2:], ["doctor", "--offline"])
-        self.assertEqual(commands[4]["args"], ["up", "-d", "--force-recreate", "controller"])
+        builds = [c for c in commands if 'build' in c['args']]
+        self.assertEqual(len(builds), 3)
+        self.assertIn("MASF_REVISION=" + revision, builds[0]["args"])
+        self.assertTrue(all(c["args"][:2] == ["--host", "unix:///test/socket"] for c in builds))
+        self.assertIn("controller", builds[0]["args"])
+        self.assertIn("runtime", builds[1]["args"])
+        self.assertIn("masf-runner:pilot", builds[2]["args"])
+        self.assertTrue(any(c['args'][-2:] == ['doctor', '--offline'] for c in commands))
+        self.assertEqual([c['args'] for c in commands if 'up' in c['args']],
+                         [["up", "-d", "--force-recreate", "controller"]])
         self.assertEqual(self.state.read_text(), "existing state")
         self.assertEqual(self.config.read_text(), "# Private registry preserved during updates\n")
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_update_recreates_existing_separate_observer_and_verifies_image(self):
+        self.stub(self.installation / 'observe')
+        result = self.make('update')
+        observer = [c['args'] for c in self.commands() if c['command'] == 'observe']
+        self.assertIn(['up', '-d', '--no-deps', '--force-recreate', 'observer'], observer)
+        self.assertIn('Servicio observer actualizado', result.stdout)
+        self.assertTrue(any(c['args'][-1] == 'observer-container' for c in self.commands()))
+
+    def test_update_supports_explicit_observer_wrapper(self):
+        wrapper = self.root / 'custom observer'
+        self.stub(wrapper)
+        self.make('update', f'MASF_OBSERVER_CONTROL={wrapper}')
+        self.assertTrue(any(c['command'] == 'custom observer' and 'up' in c['args'] for c in self.commands()))
+
+    def test_update_supports_observer_in_controller_project(self):
+        self.env['MASF_TEST_SERVICES'] = 'controller\nobserver'
+        self.make('update')
+        self.assertTrue(any(c['command'] == 'control' and c['args'] ==
+                            ['up', '-d', '--no-deps', '--force-recreate', 'observer'] for c in self.commands()))
+
+    def test_update_keeps_stopped_observer_stopped(self):
+        self.stub(self.installation / 'observe')
+        self.env['MASF_TEST_OBSERVER_STOPPED'] = '1'
+        result = self.make('update')
+        self.assertIn('Sin observador activo', result.stdout)
+        self.assertFalse(any(c['command'] == 'observe' and 'up' in c['args'] for c in self.commands()))
+
+    def test_update_rejects_stale_controller_or_observer_image(self):
+        self.stub(self.installation / 'observe')
+        for service in ('controller', 'observer'):
+            with self.subTest(service=service):
+                self.env['MASF_TEST_STALE_SERVICE'] = service
+                result = self.make('update', success=False)
+                self.assertIn(f'El servicio {service} no usa la imagen construida', result.stderr)
+
+    def test_update_reports_observer_recreation_failure(self):
+        self.stub(self.installation / 'observe')
+        self.env['MASF_TEST_FAIL'] = '--no-deps --force-recreate observer'
+        self.make('update', success=False)
+
+    def test_observer_discovery_failure_prevents_build(self):
+        self.stub(self.installation / 'observe')
+        for failure in ('config --services', 'ps --status running --quiet observer'):
+            with self.subTest(failure=failure):
+                self.log.unlink(missing_ok=True)
+                self.env['MASF_TEST_FAIL'] = failure
+                self.make('update', success=False)
+                self.assertFalse(any('build' in c['args'] or 'up' in c['args'] for c in self.commands()))
+
+    def test_invalid_observer_wrapper_prevents_build(self):
+        result = self.make('update', f'MASF_OBSERVER_CONTROL={self.root / "missing"}', success=False)
+        self.assertIn('no es ejecutable', result.stderr)
+        self.assertEqual(self.commands(), [])
 
     def test_update_refuses_feature_branch_and_detached_head(self):
         for args in (("switch", "-c", "feature"), ("checkout", "--detach")):
